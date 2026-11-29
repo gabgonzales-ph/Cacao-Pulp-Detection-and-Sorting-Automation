@@ -28,16 +28,23 @@
 # Feeding/Sorting text. DISPENSE stage: countdown pauses, no time lost.
 # BELT stage: the empty window restarts at full EMPTY_WINDOW_SEC on recovery.
 #
-# Emergency stop (Y090, NC contact on GPIO5, components/estop.py): pressed ->
-# ONLY the dispenser and cracker relays turn off. The conveyor keeps running and
-# detection/kicking carry on. While it is pressed the dispenser countdown is
-# frozen, Start cannot begin a new batch, and line 1 of the LCD reads Emergency Stop. Released ->
-# the dispenser/cracker relays are restored for the current state and the
-# process resumes.
+# Stop inputs (components/estop.py), OR-combined:
+#   - Emergency stop BUTTON, GPIO5: stop while pressed.
+#   - ENABLE SWITCH, GPIO6 (latching, normally open): stop while RELEASED (or
+#     if its wire is broken). Engage it to run. Released at boot = stopped.
+# While EITHER is active ONLY the dispenser and cracker relays turn off. The
+# conveyor keeps running and detection/kicking carry on. While stopped the
+# dispenser countdown is frozen, Start cannot begin a new batch, and the LCD
+# shows "Emergency Stop" for either input. When BOTH are
+# clear the dispenser/cracker relays are restored for the current state.
 #
 # The Shutdown button (GPIO17) is read in components/buttons.py (the kernel
 # gpio-shutdown overlay must be removed from config.txt):
-#   hold 2 s while IDLE -> clean shutdown of the Pi (ignored during a batch)
+#   FEEDING / SORTING (any sub-state, camera dropout, stop active):
+#       a plain press, acted on at RELEASE, aborts the batch -> IDLE
+#       (relays off, kicks cleared, timers and G/R counts reset)
+#   IDLE: hold 2 s -> clean shutdown of the Pi. A press that began during a
+#       batch never counts toward the hold.
 #
 # Tracker decision stability: a pulp's class is decided by confidence-weighted
 # voting over its first frames and only confirmed once one class holds
@@ -59,7 +66,7 @@ from webcam_config import (DEVICE_INDEX, RESOLUTION, FRAMERATE,
                            CAMERA_CONTROLS, INITIAL_WAIT, LOCK_WAIT)
 from components.buttons import (setup_buttons, start_pressed, shutdown_event,
                                 cleanup_buttons)
-from components.estop import setup_estop, estop_active
+from components.estop import setup_estop, estop_active, estop_cause
 from components.motors import (setup_motors, all_on, all_off, motors_on,
                                cracker_off, dispenser_on, cleanup_motors)
 try:
@@ -548,6 +555,7 @@ def reopen_camera():
 #             phase "BELT":     conveyor alone on until EMPTY_WINDOW_SEC passes
 #                               with no new confirmed pulp, then back to IDLE.
 #             Start switches back to FEEDING and resets the SORTING timers.
+#   Shutdown button press (on release) during FEEDING/SORTING aborts to IDLE.
 state = "IDLE"
 phase = ""                  # "DISPENSE" or "BELT" while state == "SORTING"
 idle_title = ""             # only used for the "Camera Error" overlay on the Idle screen
@@ -563,14 +571,14 @@ cam_next_reopen = 0.0
 cam_paused = False
 cam_paused_at = 0.0
 shutdown_requested = False
-estop_paused = False        # True while the emergency stop is pressed
+estop_paused = False        # True while the button is pressed OR the enable switch is released
 estop_last = 0.0
 
 
 def apply_outputs():
     """Set the relays for the current state (used after a camera pause or e-stop release)."""
     if estop_paused and state in ("FEEDING", "SORTING"):
-        cracker_off()            # emergency stop: dispenser + cracker stay off,
+        cracker_off()            # stop active: dispenser + cracker stay off,
         dispenser_off()          # the conveyor keeps running
         motors_on()
     elif state == "FEEDING":
@@ -596,18 +604,42 @@ def begin_sorting():
     state = "SORTING"
 
 
+def abort_to_idle():
+    """Shutdown button pressed during a batch: same as a normal batch end
+    (all relays off, back to IDLE) plus pending kicks cleared and the timers,
+    tracker and G/R counts reset."""
+    global state, phase, idle_title, dispenser_end, belt_end, tracked
+    global cam_fail_since, cam_paused, last_lcd
+    print(f"[STATE] Shutdown button pressed during {state} - batch aborted, back to Idle")
+    all_off()
+    clear_pending()
+    tracker.reset()                      # clears tracks and G/R counts
+    tracked = []
+    _drain(frame_queue)
+    _drain(detection_queue)
+    phase = ""
+    dispenser_end = 0.0
+    belt_end = 0.0
+    cam_fail_since, cam_paused = None, False
+    idle_title = ""
+    last_lcd = 0.0
+    state = "IDLE"
+
+
 if lcd_ok:
     lcd_clear()
 
 while not stop_event.is_set():
 
-    # ── EMERGENCY STOP: dispenser + cracker only (conveyor keeps running) ───
+    # ── STOP INPUTS: dispenser + cracker only (conveyor keeps running) ──────
+    # Active = emergency button pressed OR enable switch released.
     if estop_active():
         t_e = time.time()
         if not estop_paused:
             estop_paused = True
             estop_last = t_e
-            print("[ESTOP] Pressed - dispenser and cracker off, conveyor keeps running")
+            print(f"[ESTOP] Active ({estop_cause()}) - dispenser and cracker off, "
+                  f"conveyor keeps running")
             if state != "IDLE" and not cam_paused:
                 cracker_off()
                 dispenser_off()
@@ -619,7 +651,7 @@ while not stop_event.is_set():
         estop_last = t_e
     elif estop_paused:
         estop_paused = False
-        print(f"[ESTOP] Released - resuming ({state})")
+        print(f"[ESTOP] Cleared - resuming ({state})")
         if state != "IDLE" and not cam_paused:
             apply_outputs()                  # camera recovery restores them otherwise
         last_lcd = 0.0                       # redraw the status line immediately
@@ -631,7 +663,7 @@ while not stop_event.is_set():
         else:
             lcd_show(idle_title or "System Ready", "Press Start")
 
-        if shutdown_event(allow_hold=True) == "hold":
+        if shutdown_event(in_idle=True) == "hold":
             print("[STATE] Shutdown button held - shutting down")
             shutdown_requested = True
             # Immediately replace the idle message; leave this on the LCD
@@ -658,10 +690,12 @@ while not stop_event.is_set():
             time.sleep(0.05)
         continue
 
-    # ── Shutdown button outside IDLE: poll and discard ──────────────────────
-    # A hold that starts during a batch must never become a shutdown, even if
-    # the button is still held when the batch ends (allow_hold=False).
-    shutdown_event(allow_hold=False)
+    # ── Shutdown button during FEEDING / SORTING = abort the batch ──────────
+    # Fires when the press is released. Works in every non-IDLE state: either
+    # SORTING stage, camera dropout, and while a stop input is active.
+    if shutdown_event(in_idle=False) == "abort":
+        abort_to_idle()
+        continue
 
     # ── Start button during FEEDING = switch to SORTING ─────────────────────
     if state == "FEEDING" and start_pressed():
@@ -682,7 +716,7 @@ while not stop_event.is_set():
         # If the camera is paused, keep all relays off. apply_outputs() will
         # restore the correct FEEDING outputs after the camera recovers.
         if not cam_paused:
-            apply_outputs()      # all on, except dispenser/cracker if e-stop is pressed
+            apply_outputs()      # all on, except dispenser/cracker if a stop is active
         continue
 
     # ── SORTING timers (frozen while the camera is paused) ──────────────────
@@ -848,5 +882,4 @@ if shutdown_requested:
     r = subprocess.run(["sudo", "-n", "shutdown", "-h", "now"],
                        capture_output=True, text=True)
     if r.returncode != 0:
-        log_error(f"[SHUTDOWN] failed: {r.stderr.strip()}")
         log_error(f"[SHUTDOWN] failed: {r.stderr.strip()}")
