@@ -25,9 +25,9 @@ FREQ_HZ = 50
 PERIOD_US = 1_000_000 / FREQ_HZ  # 20 000 us
 
 # Defaults mirror components/rejector.py
-REST_ANGLE = 90
-KICK_ANGLE = 0
-MOVE_SEC = 0.20
+REST_ANGLE = 180
+KICK_ANGLE = 50
+MOVE_SEC = 0.10
 HOLD_SEC = 0.15
 
 

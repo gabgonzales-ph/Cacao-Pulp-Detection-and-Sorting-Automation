@@ -38,6 +38,12 @@
 # The Shutdown button (GPIO17) is read in components/buttons.py (the kernel
 # gpio-shutdown overlay must be removed from config.txt):
 #   hold 2 s while IDLE -> clean shutdown of the Pi (ignored during a batch)
+#
+# Tracker decision stability: a pulp's class is decided by confidence-weighted
+# voting over its first frames and only confirmed once one class holds
+# CLASS_AGREE of the votes. After confirmation the class never changes, the
+# track survives longer dropouts (no respawn / double count), and extra boxes
+# landing on a confirmed pulp are ignored.
 
 import os
 import queue
@@ -87,10 +93,12 @@ CONF_THRESHOLD = 0.5       # minimum model confidence (0-1) to count a detection
 NMS_THRESHOLD  = 0.4
 NUM_THREADS    = 3
 
-CONFIRM_FRAMES = 2         # frames a pulp must be seen before it is counted
+CONFIRM_FRAMES = 3        # frames a pulp must be seen before it is counted
+CLASS_AGREE    = 0.65       # winning class needs this share of the confidence-weighted votes to confirm
 PROXIMITY_PX   = 80        # max centre distance to match a detection to a track
-MAX_MISSED     = 4         # frames a track survives with no match
-
+MAX_MISSED     = 4         # frames an UNCONFIRMED track survives with no match
+CONFIRMED_MAX_MISSED = 6  # frames a CONFIRMED track survives (prevents respawn with a new class)
+GHOST_IOU      = 0.15      # unmatched box overlapping a confirmed pulp by this much is a duplicate
 COLOR_PENDING = (0, 255, 255)
 COLOR_GOOD    = (0, 255, 0)
 COLOR_REJECT  = (0, 0, 255)
@@ -246,10 +254,12 @@ def trigger_actuator():
 
 
 class PulpTracker:
-    def __init__(self, confirm_frames, proximity_px, max_missed):
+    def __init__(self, confirm_frames, proximity_px, max_missed,
+                 confirmed_max_missed=CONFIRMED_MAX_MISSED):
         self.confirm_frames = confirm_frames
         self.proximity_px   = proximity_px
         self.max_missed     = max_missed
+        self.confirmed_max_missed = confirmed_max_missed
         self.pool = []
         self.counts = {0: 0, 1: 0}      # per-batch totals, counted once at confirm
 
@@ -262,16 +272,45 @@ class PulpTracker:
         x1, y1, x2, y2 = box
         return ((x1 + x2) / 2, (y1 + y2) / 2)
 
-    def _nearest(self, cx, cy):
-        best, best_d = None, float("inf")
+    @staticmethod
+    def _iou(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter == 0:
+            return 0.0
+        ua = ((a[2] - a[0]) * (a[3] - a[1]) +
+              (b[2] - b[0]) * (b[3] - b[1]) - inter)
+        return inter / ua if ua > 0 else 0.0
+
+    def _match(self, det):
+        """Best free track by centre distance OR box overlap; confirmed tracks win ties."""
+        cx, cy = self._center(det["box"])
+        best, best_score = None, float("inf")
         for e in self.pool:
             if e["seen_this_frame"]:
                 continue                # two pulp can't share a track
             ex, ey = self._center(e["box"])
             d = ((cx - ex) ** 2 + (cy - ey) ** 2) ** 0.5
-            if d < self.proximity_px and d < best_d:
-                best, best_d = e, d
+            iou = self._iou(det["box"], e["box"])
+            gate = self.proximity_px * (1.5 if e["confirmed"] else 1.0)
+            if d < gate or iou > 0.2:
+                score = d - (30 if e["confirmed"] else 0) - 100 * iou
+                if score < best_score:
+                    best, best_score = e, score
         return best
+
+    def _is_ghost(self, det):
+        """Unmatched detection sitting on a confirmed pulp = duplicate box, ignore it."""
+        cx, cy = self._center(det["box"])
+        for e in self.pool:
+            if not e["confirmed"]:
+                continue
+            x1, y1, x2, y2 = e["box"]
+            if ((x1 <= cx <= x2 and y1 <= cy <= y2)
+                    or self._iou(det["box"], e["box"]) > GHOST_IOU):
+                return True
+        return False
 
     @staticmethod
     def _touches(box, line_y):
@@ -279,10 +318,18 @@ class PulpTracker:
 
     def _evaluate(self, e, line_y):
         if not e["confirmed"] and e["hits"] >= self.confirm_frames:
-            e["confirmed"] = True
-            self.counts[e["class_id"]] += 1
-            print(f"[CONFIRMED] {e['class_name']} (conf={e['confidence']:.2f}) "
-                  f"after {e['hits']} frames")
+            v = e["votes"]
+            winner = 0 if v[0] >= v[1] else 1
+            total = v[0] + v[1]
+            # Confirm only when one class clearly wins the vote; otherwise stay
+            # pending and keep collecting frames.
+            if total > 0 and v[winner] / total >= CLASS_AGREE:
+                e["class_id"] = winner
+                e["class_name"] = CLASSES.get(winner, "unknown")
+                e["confirmed"] = True
+                self.counts[winner] += 1
+                print(f"[CONFIRMED] {e['class_name']} (votes good={v[0]:.2f} "
+                      f"reject={v[1]:.2f}) after {e['hits']} frames")
 
         if (line_y is not None and e["class_id"] == REJECT_CLASS
                 and self._touches(e["box"], line_y)):
@@ -301,22 +348,27 @@ class PulpTracker:
             e["seen_this_frame"] = False
 
         for det in detections:
-            cx, cy = self._center(det["box"])
-            e = self._nearest(cx, cy)
+            e = self._match(det)
             if e is not None:
                 e["box"] = det["box"]
                 e["confidence"] = det["confidence"]
                 e["seen_this_frame"] = True
                 e["missed"] = 0
-                # Class is locked once confirmed so flicker can't flip it.
+                # Once confirmed the class is fully locked. Before that it is
+                # the running vote winner, not just the latest frame.
                 if not e["confirmed"]:
-                    e["class_id"] = det["class_id"]
-                    e["class_name"] = det["class_name"]
+                    e["votes"][det["class_id"]] += det["confidence"]
                     e["hits"] += 1
+                    e["class_id"] = 0 if e["votes"][0] >= e["votes"][1] else 1
+                    e["class_name"] = CLASSES.get(e["class_id"], "unknown")
             else:
+                if self._is_ghost(det):
+                    continue            # duplicate box on an already-confirmed pulp
+                votes = {0: 0.0, 1: 0.0}
+                votes[det["class_id"]] = det["confidence"]
                 e = {"box": det["box"], "class_id": det["class_id"],
                      "class_name": det["class_name"],
-                     "confidence": det["confidence"], "hits": 1,
+                     "confidence": det["confidence"], "hits": 1, "votes": votes,
                      "confirmed": False, "actuator_fired": False,
                      "touched_line": False, "missed": 0,
                      "seen_this_frame": True}
@@ -326,7 +378,9 @@ class PulpTracker:
         for e in self.pool:
             if not e["seen_this_frame"]:
                 e["missed"] += 1
-        self.pool = [e for e in self.pool if e["missed"] <= self.max_missed]
+        self.pool = [e for e in self.pool
+                     if e["missed"] <= (self.confirmed_max_missed if e["confirmed"]
+                                        else self.max_missed)]
         return self.pool
 
 
@@ -785,7 +839,7 @@ if lcd_ok:
         lcd_show("Shutting Down", "Please wait...")
     else:
         lcd_clear()
-        lcd_show("Stopped")
+        lcd_show("Power Off")
 cleanup_buttons()
 print("Stopped")
 
@@ -794,4 +848,5 @@ if shutdown_requested:
     r = subprocess.run(["sudo", "-n", "shutdown", "-h", "now"],
                        capture_output=True, text=True)
     if r.returncode != 0:
+        log_error(f"[SHUTDOWN] failed: {r.stderr.strip()}")
         log_error(f"[SHUTDOWN] failed: {r.stderr.strip()}")

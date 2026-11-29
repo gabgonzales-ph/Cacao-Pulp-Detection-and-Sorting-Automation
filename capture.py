@@ -1,5 +1,6 @@
 # capture.py - dataset capture for the cacao pulp sorter (USB webcam)
-# A = accept, R = reject, E = empty belt, T = toggle conveyor motor, Q = quit
+# A = accept, R = reject, E = empty belt, M = mixed (good + reject),
+# T = toggle conveyor motor, Q = quit
 # Stop any service holding the camera first (and the GPIO pins).
 
 import os
@@ -21,6 +22,7 @@ CLASSES = {
     ord("a"): ("accept", "accept"),
     ord("r"): ("reject", "reject"),
     ord("e"): ("empty",  "empty"),
+    ord("m"): ("mixed",  "mixed"),
 }
 for _name, _ in CLASSES.values():
     os.makedirs(os.path.join(BASE_DIR, _name), exist_ok=True)
@@ -103,7 +105,7 @@ def main():
                 print(f"[WARN] Failed to set {ctrl}={value}: {r.stderr.strip()}")
         time.sleep(LOCK_WAIT)
 
-        print("\nA = accept | R = reject | E = empty | T = motor on/off | Q = quit\n")
+        print("\nA = accept | R = reject | E = empty | M = mixed | T = motor on/off | Q = quit\n")
         while True:
             ret, frame = cap.read()
             if not ret:
@@ -120,7 +122,7 @@ def main():
             counts = "  ".join(
                 f"{label[0].upper()}:{count_images(os.path.join(BASE_DIR, folder))}"
                 for label, folder in CLASSES.values())
-            cv2.putText(view, f"A/R/E save, T motor, Q quit   {counts}", (10, 25),
+            cv2.putText(view, f"A/R/E/M save, T motor, Q quit   {counts}", (10, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
             cv2.putText(view, f"MOTOR: {'ON' if motor_running else 'OFF'}", (10, 50),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55,
@@ -128,7 +130,7 @@ def main():
             cv2.imshow("Capture", view)
 
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("A"), ord("R"), ord("E"), ord("T"), ord("Q")):
+            if key in (ord("A"), ord("R"), ord("E"), ord("M"), ord("T"), ord("Q")):
                 key += 32  # Caps Lock: treat uppercase as lowercase
             if key == ord("q"):
                 break

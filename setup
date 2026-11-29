@@ -1,0 +1,5 @@
+cd cacao_pulp
+source ~/cacao_pulp/venv313/bin/activate
+sudo systemctl stop cacao-sorter.service
+
+pw: cacao
