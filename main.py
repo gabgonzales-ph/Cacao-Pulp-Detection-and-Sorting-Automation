@@ -63,11 +63,10 @@
 #     next to main.py). Warnings/errors are also appended to error.log as before.
 #     VERBOSE=1 shows debug lines (per-inference detections, per-second FPS,
 #     camera control values) on the console too; the file always keeps them.
-#   - At start-up a SELF-CHECK table is printed: LCD, buttons, stop inputs,
-#     relays, servo, model, camera, camera controls, a timed test inference,
-#     config sanity, CPU temperature / power, disk, shutdown permission.
-#     Statuses: OK / WARN / FAIL / SKIP / INFO. A FAIL does not stop boot; it
-#     is reported so you can see exactly which part is not working.
+#   - At start-up a short SELF-CHECK table is printed (console + log only, not
+#     on the LCD) covering: LCD, buttons, cracker, dispenser, conveyor, servo,
+#     model, camera. Statuses: OK / WARN / FAIL / SKIP. A FAIL does not stop
+#     boot; it is reported so you can see which part is not working.
 #   - While running, a [HEALTH] line is printed every HEALTH_INTERVAL_SEC
 #     (every HEALTH_IDLE_INTERVAL_SEC in IDLE) with state, stop inputs, camera,
 #     inference thread, LCD, commanded relay states, counts and CPU/power, plus
@@ -81,7 +80,6 @@
 import logging
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import sys
@@ -97,7 +95,6 @@ SYSTEM_LOG = os.path.join(HERE, "system.log")
 HEALTH_INTERVAL_SEC = float(os.environ.get("HEALTH_INTERVAL", "10"))   # while FEEDING/SORTING
 HEALTH_IDLE_INTERVAL_SEC = 60.0     # while IDLE
 VERBOSE = os.environ.get("VERBOSE", "0") == "1"
-INF_WARN_MS = 250.0         # self-check: slower than this per frame is flagged
 INF_STALE_SEC = 5.0         # running: no finished inference this long = warning
 LOW_FPS_WARN = 5.0          # running: main-loop FPS below this = warning
 TEMP_WARN_C = 75.0          # Pi 4 starts throttling near 80 C
@@ -191,11 +188,6 @@ try:
 except ImportError:
     START_BUTTON_PIN, SHUTDOWN_BUTTON_PIN = 27, 17
 try:
-    from components.estop import (ESTOP_PIN, ENABLE_PIN, ESTOP_NORMALLY_CLOSED,
-                                  ENABLE_STOP_LEVEL)
-except ImportError:
-    ESTOP_PIN, ENABLE_PIN, ESTOP_NORMALLY_CLOSED, ENABLE_STOP_LEVEL = 5, 6, False, 1
-try:
     from components.lcd import LCD_ADDRESS
 except ImportError:
     LCD_ADDRESS = 0x27
@@ -262,7 +254,7 @@ PREVIEW_WIDTH = 640        # preview window width; the frame is shrunk to this f
 DEBUG_SCORES = os.environ.get("DEBUG_SCORES", "0") == "1"
 
 # ─── Model / detection settings (same values as the coffee project) ──────────
-MODEL_PATH     = os.path.join(HERE, "models", "v5.tflite")
+MODEL_PATH     = os.path.join(HERE, "models", "v6.tflite")
 CLASSES        = {0: "good", 1: "reject"}      # same order as training data.yaml
 REJECT_CLASS   = 1
 CONF_THRESHOLD = 0.5       # minimum model confidence (0-1) to count a detection; tune on the belt
@@ -323,6 +315,9 @@ _LVL = {"OK": logging.INFO, "INFO": logging.INFO, "SKIP": logging.INFO,
         "WARN": logging.WARNING, "FAIL": logging.ERROR}
 
 
+_ORDER = ["LCD", "Buttons", "Cracker", "Dispenser", "Conveyor", "Servo", "Model", "Camera"]
+
+
 def check(status, name, detail=""):
     checks.append((status, name, detail))
 
@@ -337,7 +332,8 @@ def print_selfcheck():
     syslog.info("=" * 70)
     syslog.info("SYSTEM SELF-CHECK")
     syslog.info("-" * 70)
-    for status, name, detail in checks:
+    for status, name, detail in sorted(checks, key=lambda c: _ORDER.index(c[1])
+                                       if c[1] in _ORDER else len(_ORDER)):
         syslog.log(_LVL[status], "[%s] %-16s %s", _TAG[status], name, detail)
     n_ok, n_warn, n_fail = selfcheck_counts()
     syslog.info("-" * 70)
@@ -345,12 +341,13 @@ def print_selfcheck():
     syslog.info("=" * 70)
 
 
-def init_component(name, fn, detail_ok):
-    """Run a setup function; record OK, or FAIL and re-raise (same as before:
-    a hardware init failure still stops start-up with 'Init Failed')."""
+def init_component(name, fn, detail_ok=None):
+    """Run a setup function; record OK (if detail_ok is given) or FAIL and
+    re-raise (a hardware init failure still stops start-up with 'Init Failed')."""
     try:
         fn()
-        check("OK", name, detail_ok)
+        if detail_ok:
+            check("OK", name, detail_ok)
     except Exception as e:
         check("FAIL", name, f"init error: {e!r}")
         raise
@@ -404,33 +401,6 @@ def throttle_flags():
     return now, past
 
 
-def gpio_shutdown_overlay_present():
-    for p in ("/boot/firmware/config.txt", "/boot/config.txt"):
-        if os.path.exists(p):
-            try:
-                with open(p) as f:
-                    for line in f:
-                        if line.strip().startswith("dtoverlay=gpio-shutdown"):
-                            return True
-            except Exception:
-                return None
-            return False
-    return None
-
-
-def shutdown_permission():
-    """True/False/None: can this process run 'sudo -n shutdown'? (not executed)"""
-    try:
-        if os.geteuid() == 0:
-            return True
-        r = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True, timeout=3)
-        if r.returncode != 0:
-            return False
-        return "shutdown" in r.stdout or "NOPASSWD: ALL" in r.stdout
-    except Exception:
-        return None
-
-
 # ─── Init ────────────────────────────────────────────────────────────────────
 stop_event = threading.Event()
 
@@ -451,7 +421,7 @@ interpreter = None          # None = no-model fallback
 cap = None
 img_w = img_h = 416
 channels_first = False
-selftest_frame = None       # a real camera frame kept for the start-up inference test
+selftest_frame = None       # last frame read during the camera self-check
 t_boot = time.time()
 
 
@@ -497,19 +467,17 @@ try:
         lcd_err = repr(e)
         log_error(f"[WARN] LCD init failed: {e!r}", logging.WARNING)
 
-    init_component("Buttons", setup_buttons,
-                   f"Start GPIO{START_BUTTON_PIN} and Shutdown GPIO{SHUTDOWN_BUTTON_PIN} configured")
-    init_component("Stop inputs", setup_estop,
-                   f"e-stop button GPIO{ESTOP_PIN} and enable switch GPIO{ENABLE_PIN} configured")
+    init_component("Buttons", setup_buttons)          # result reported by the self-check
+    init_component("Stop inputs", setup_estop)        # only shown if it fails
 
     def _init_relays():
         setup_motors()
         all_off()
-    init_component("Relays", _init_relays,
-                   "3 relays commanded OFF (GPIO23/24/25, active-LOW); no feedback - "
-                   "confirm with the relay LEDs")
-    init_component("Servo kicker", setup_rejector,
-                   "initialized on GPIO12; no position feedback - confirm movement by eye")
+    init_component("Relays", _init_relays)
+    for _n in ("Cracker", "Dispenser", "Conveyor"):
+        check("OK", _n, "relay init ok, commanded OFF (no feedback - confirm with the relay LED)")
+    init_component("Servo", setup_rejector,
+                   "init ok on GPIO12; no position feedback - confirm movement by eye")
 
     if not os.path.exists(MODEL_PATH):
         log_error(f"[WARN] Model not found: {MODEL_PATH} - running without detection",
@@ -580,10 +548,8 @@ try:
                 ctrl_bad.append(ctrl)
                 syslog.warning("Failed to set %s=%s: %r", ctrl, value, e)
         if ctrl_bad:
-            check("WARN", "Camera controls", f"{len(ctrl_bad)} of {len(CAMERA_CONTROLS)} not applied: "
-                                             f"{', '.join(ctrl_bad)} (exposure/white balance may drift)")
-        else:
-            check("OK", "Camera controls", f"all {len(CAMERA_CONTROLS)} v4l2 controls applied")
+            syslog.warning("%d of %d camera controls not applied: %s", len(ctrl_bad),
+                           len(CAMERA_CONTROLS), ", ".join(ctrl_bad))
         syslog.info("Waiting %ss for settings to take effect...", LOCK_WAIT)
         time.sleep(LOCK_WAIT)
 
@@ -604,6 +570,8 @@ try:
             _fps = _good / _dt
             _bright = float(selftest_frame.mean())
             _notes = []
+            if ctrl_bad:
+                _notes.append(f"{len(ctrl_bad)} camera control(s) not applied")
             if (_w, _h) != tuple(RESOLUTION):
                 _notes.append(f"resolution is {_w}x{_h}, requested {RESOLUTION[0]}x{RESOLUTION[1]}")
             if _fps < 0.6 * FRAMERATE:
@@ -889,182 +857,32 @@ def run_inference(frame_bgr):
 
 
 # ─── Start-up self-check (runs once, before the inference thread starts) ─────
-def _pin_check(pin):
-    v = read_pin(pin)
-    if v is None:
-        return ("WARN", f"GPIO{pin}: could not read the pin")
-    if v == 1:
-        return ("OK", f"GPIO{pin} idle HIGH (not pressed)")
-    return ("WARN", f"GPIO{pin} reads LOW at boot: held down, shorted or miswired")
-
-
+# Covers: LCD, buttons, cracker, dispenser, conveyor, servo, model, camera.
+# Relays / servo / model / camera are recorded during init above.
 def chk_lcd():
     if not lcd_ok:
         return ("FAIL", f"init failed ({lcd_err}); no display, but the sorter still runs")
     p = i2c_probe(LCD_ADDRESS)
-    if p is True:
-        return ("OK", f"16x2 init ok, 0x{LCD_ADDRESS:02X} responds on I2C bus 1")
     if p is False:
         return ("WARN", f"init ok but 0x{LCD_ADDRESS:02X} not seen by i2cdetect")
-    return ("OK", "init ok (i2cdetect not available - bus not probed)")
+    return ("OK", f"16x2 init ok, 0x{LCD_ADDRESS:02X}")
 
 
-def chk_estop_button():
-    v = read_pin(ESTOP_PIN)
-    if v is None:
-        return ("WARN", f"GPIO{ESTOP_PIN}: could not read the pin")
-    stop_level = 1 if ESTOP_NORMALLY_CLOSED else 0
-    if v == stop_level:
-        return ("WARN", f"GPIO{ESTOP_PIN} reads STOP at boot (button pressed or wiring fault)")
-    note = "" if ESTOP_NORMALLY_CLOSED else "; NO contact: a broken wire is NOT detected"
-    return ("OK", f"GPIO{ESTOP_PIN} released (run){note}")
-
-
-def chk_enable_switch():
-    v = read_pin(ENABLE_PIN)
-    if v is None:
-        return ("WARN", f"GPIO{ENABLE_PIN}: could not read the pin")
-    if v == int(ENABLE_STOP_LEVEL):
-        return ("WARN", f"GPIO{ENABLE_PIN} RELEASED or wire broken - system starts STOPPED; "
-                        f"engage the enable switch to run")
-    return ("OK", f"GPIO{ENABLE_PIN} engaged (run); a released switch or broken wire will stop")
-
-
-def chk_stop_logic():
-    active = estop_active()
-    cause = estop_cause()
-    b = read_pin(ESTOP_PIN)
-    e = read_pin(ENABLE_PIN)
-    if b is None or e is None:
-        return ("INFO", f"stop active={active} cause={cause} (raw pins unreadable)")
-    raw_stop = (b == (1 if ESTOP_NORMALLY_CLOSED else 0)) or (e == int(ENABLE_STOP_LEVEL))
-    if raw_stop != bool(active):
-        return ("WARN", f"estop module says stopped={active} but pin levels say {raw_stop}")
-    return ("OK", f"stop logic agrees with pins: stopped={'yes (' + str(cause) + ')' if active else 'no'}")
-
-
-def chk_inference():
-    if interpreter is None:
-        return ("SKIP", "no model loaded")
-    frame = selftest_frame
-    src = "live camera frame"
-    if frame is None:
-        frame = np.zeros((RESOLUTION[1], RESOLUTION[0], 3), np.uint8)
-        src = "blank test frame"
-    times = []
-    n = 0
-    for _ in range(4):                       # first run includes warm-up
-        t0 = time.time()
-        n = len(run_inference(frame))
-        times.append((time.time() - t0) * 1000.0)
-    ms = sorted(times[1:])[1]                # median of the last 3
-    detail = (f"{ms:.0f} ms per frame (max ~{1000.0 / max(ms, 1e-3):.1f} inferences/s), "
-              f"{n} detection(s) on {src}")
-    if ms > INF_WARN_MS:
-        return ("WARN", detail + " - slow; the sorter will see few frames per pulp")
-    return ("OK", detail)
-
-
-def chk_crop():
-    if interpreter is None:
-        return ("SKIP", "no model loaded")
-    if (CROP_W, CROP_H) != (img_w, img_h):
-        return ("WARN", f"crop {CROP_W}x{CROP_H} is resized to the model's {img_w}x{img_h} "
-                        f"(slightly stretched vs training; capture/training use {img_w}x{img_h})")
-    return ("OK", f"crop {CROP_W}x{CROP_H} matches the model input")
-
-
-def chk_trigger():
-    if TRIGGER_LINE_OFFSET > CROP_H or TRIGGER_LINE_OFFSET < 0:
-        return ("WARN", f"trigger line {TRIGGER_LINE_OFFSET}px is outside the {CROP_H}px crop - "
-                        f"rejects would never trigger")
-    return ("OK", f"trigger line {TRIGGER_LINE_OFFSET}px from crop top (crop height {CROP_H}px)")
-
-
-def chk_kick():
-    if KICK_DELAY_SEC == 0.0:
-        return ("INFO", "KICK_DELAY_SEC = 0.0: not yet set from camera-to-kicker distance / belt speed")
-    return ("OK", f"KICK_DELAY_SEC = {KICK_DELAY_SEC:.2f} s")
-
-
-def chk_belt_speed():
-    if BELT_SPEED_PX_S == 0.0:
-        return ("INFO", "BELT_SPEED_PX_S = 0: lag compensation OFF (boxes trail the pulp by the "
-                        "inference time). Measure the belt speed and set it.")
-    return ("OK", f"BELT_SPEED_PX_S = {BELT_SPEED_PX_S:.0f} base-px/s (lag compensation on)")
-
-
-def chk_power():
-    temp = cpu_temp_c()
-    flags = throttle_flags()
-    parts, bad = [], False
-    if temp is not None:
-        parts.append(f"CPU {temp:.1f} C")
-        bad = bad or temp >= TEMP_WARN_C
-    if flags is None:
-        parts.append("throttle flags unavailable")
-    else:
-        now_f, past_f = flags
-        if now_f:
-            parts.append("NOW: " + ", ".join(now_f))
-            bad = True
-        if past_f:
-            parts.append("since boot: " + ", ".join(past_f))
-            bad = True
-        if not now_f and not past_f:
-            parts.append("no throttling / under-voltage")
-    if temp is None and flags is None:
-        return ("SKIP", "not a Raspberry Pi or sensors unavailable")
-    return ("WARN" if bad else "OK", "; ".join(parts))
-
-
-def chk_disk():
-    u = shutil.disk_usage(HERE)
-    free_gb = u.free / 1e9
-    return ("WARN" if free_gb < 0.5 else "OK", f"{free_gb:.1f} GB free")
-
-
-def chk_overlay():
-    p = gpio_shutdown_overlay_present()
-    if p is None:
-        return ("SKIP", "config.txt not found / not readable")
-    if p:
-        return ("WARN", "dtoverlay=gpio-shutdown is enabled in config.txt - it conflicts with the "
-                        "Python-managed Shutdown button (remove it and reboot)")
-    return ("OK", "kernel gpio-shutdown overlay not enabled")
-
-
-def chk_shutdown_perm():
-    p = shutdown_permission()
-    if p is True:
-        return ("OK", "this user can run 'sudo -n shutdown' (not executed)")
-    if p is False:
-        return ("WARN", "cannot confirm passwordless 'sudo -n shutdown'; the Shutdown button may "
-                        "stop the program but not power the Pi off")
-    return ("SKIP", "could not check sudo")
-
-
-def chk_software():
-    return ("INFO", f"Python {sys.version.split()[0]}, OpenCV {cv2.__version__}, NumPy {np.__version__}")
+def chk_buttons():
+    bad = []
+    for label, pin in (("Start", START_BUTTON_PIN), ("Shutdown", SHUTDOWN_BUTTON_PIN)):
+        v = read_pin(pin)
+        if v is None:
+            bad.append(f"{label} GPIO{pin} unreadable")
+        elif v == 0:
+            bad.append(f"{label} GPIO{pin} reads LOW (held, shorted or miswired)")
+    if bad:
+        return ("WARN", "; ".join(bad))
+    return ("OK", f"Start GPIO{START_BUTTON_PIN} and Shutdown GPIO{SHUTDOWN_BUTTON_PIN} idle HIGH")
 
 
 def run_selftest():
-    # Let the stop-input debounce settle so the logic check reads real values.
-    try:
-        for _ in range(6):
-            estop_active()
-            time.sleep(0.03)
-    except Exception:
-        pass
-    for name, fn in (("LCD", chk_lcd), ("Start button", lambda: _pin_check(START_BUTTON_PIN)),
-                     ("Shutdown button", lambda: _pin_check(SHUTDOWN_BUTTON_PIN)),
-                     ("E-stop button", chk_estop_button), ("Enable switch", chk_enable_switch),
-                     ("Stop logic", chk_stop_logic), ("Inference", chk_inference),
-                     ("Crop vs model", chk_crop), ("Trigger line", chk_trigger),
-                     ("Kick delay", chk_kick), ("Belt speed", chk_belt_speed),
-                     ("Power / thermal", chk_power),
-                     ("Disk", chk_disk), ("Shutdown overlay", chk_overlay),
-                     ("Shutdown perm", chk_shutdown_perm), ("Software", chk_software)):
+    for name, fn in (("LCD", chk_lcd), ("Buttons", chk_buttons)):
         try:
             r = fn()
             if r:
@@ -1075,15 +893,7 @@ def run_selftest():
     if interpreter is None:
         syslog.error("DETECTION IS OFF: relays, buttons and LCD work, but no pulp will be "
                      "detected and NO rejects will be kicked. See the Model/Camera lines above.")
-    n_ok, n_warn, n_fail = selfcheck_counts()
     syslog.info("Boot took %.1f s", time.time() - t_boot)
-    if lcd_ok:
-        if n_warn or n_fail:
-            lcd_show("Self-check", f"{n_warn}W {n_fail}F see log")
-            time.sleep(1.5)
-        else:
-            lcd_show("Self-check", "all OK")
-            time.sleep(0.8)
 
 
 run_selftest()
