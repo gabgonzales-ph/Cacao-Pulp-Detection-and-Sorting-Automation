@@ -7,7 +7,8 @@
 #
 #   IDLE --Start--> FEEDING <--> SORTING --> IDLE
 #
-#   IDLE      all relays off. LCD: "System Ready / Press Start".
+#   IDLE      all relays off. LCD: "System Ready / Press Start" (after a finished
+#             Sorting batch, line 1 shows "Last G:# R:#" until the next Start).
 #   FEEDING   cracker + dispenser + conveyor on, detection active.
 #             LCD: "Feeding" + counts. Start = switch to SORTING.
 #   SORTING   cracker off. Two stages:
@@ -65,7 +66,7 @@
 #     camera control values) on the console too; the file always keeps them.
 #   - At start-up a short SELF-CHECK table is printed (console + log only, not
 #     on the LCD) covering: LCD, buttons, cracker, dispenser, conveyor, servo,
-#     model, camera. Statuses: OK / WARN / FAIL / SKIP. A FAIL does not stop
+#     model, camera. Statuses: OK / FAIL only. A FAIL does not stop
 #     boot; it is reported so you can see which part is not working.
 #   - While running, a [HEALTH] line is printed every HEALTH_INTERVAL_SEC
 #     (every HEALTH_IDLE_INTERVAL_SEC in IDLE) with state, stop inputs, camera,
@@ -254,15 +255,15 @@ PREVIEW_WIDTH = 640        # preview window width; the frame is shrunk to this f
 DEBUG_SCORES = os.environ.get("DEBUG_SCORES", "0") == "1"
 
 # ─── Model / detection settings (same values as the coffee project) ──────────
-MODEL_PATH     = os.path.join(HERE, "models", "v6.tflite")
+MODEL_PATH     = os.path.join(HERE, "models", "v8.tflite")
 CLASSES        = {0: "good", 1: "reject"}      # same order as training data.yaml
 REJECT_CLASS   = 1
-CONF_THRESHOLD = 0.5       # minimum model confidence (0-1) to count a detection; tune on the belt
+CONF_THRESHOLD = 0.25       # minimum model confidence (0-1) to count a detection; tune on the belt
 NMS_THRESHOLD  = 0.4
 NUM_THREADS    = 3
 
-CONFIRM_FRAMES = 1        # frames a pulp must be seen before it is counted
-CLASS_AGREE    = 0.65       # winning class needs this share of the confidence-weighted votes to confirm
+CONFIRM_FRAMES = 3        # frames a pulp must be seen before it is counted
+CLASS_AGREE    = 0.25       # winning class needs this share of the confidence-weighted votes to confirm
 PROXIMITY_PX   = 80        # max centre distance to match a detection to a track
 MAX_MISSED     = 4         # frames an UNCONFIRMED track survives with no match
 CONFIRMED_MAX_MISSED = 6  # frames a CONFIRMED track survives (prevents respawn with a new class)
@@ -293,7 +294,7 @@ TRIGGER_LINE_OFFSET = 465
 # ─── Batch settings ──────────────────────────────────────────────────────────
 DISPENSER_SEC  = 120.0     # SORTING stage 1: dispenser + conveyor run this long
 BELT_SEC       = 160.0     # SORTING stage 2 fallback ONLY when there is no camera/model
-EMPTY_WINDOW_SEC = 20.0    # SORTING stage 2: no new confirmed pulp this long -> belt stops, IDLE
+EMPTY_WINDOW_SEC = 30.0    # SORTING stage 2: no new confirmed pulp this long -> belt stops, IDLE
 KICK_DELAY_SEC = 0.0       # TODO: camera-to-kicker distance / belt speed
 # Belt speed in BASE pixels per second (640x480 units), +y = pulp moves DOWN the image,
 # negative = up. Measure: time one pulp across the cyan zone, speed = CROP_H / seconds.
@@ -309,10 +310,9 @@ CAM_BY_ID = "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Webcam_Webcam-video-i
 
 
 # ─── Self-check registry and small system probes ─────────────────────────────
-checks = []                 # (status, name, detail); status: OK WARN FAIL SKIP INFO
-_TAG = {"OK": " OK ", "WARN": "WARN", "FAIL": "FAIL", "SKIP": "SKIP", "INFO": "INFO"}
-_LVL = {"OK": logging.INFO, "INFO": logging.INFO, "SKIP": logging.INFO,
-        "WARN": logging.WARNING, "FAIL": logging.ERROR}
+checks = []                 # (status, name, detail); status: OK FAIL
+_TAG = {"OK": " OK ", "FAIL": "FAIL"}
+_LVL = {"OK": logging.INFO, "FAIL": logging.ERROR}
 
 
 _ORDER = ["LCD", "Buttons", "Cracker", "Dispenser", "Conveyor", "Servo", "Model", "Camera"]
@@ -324,20 +324,19 @@ def check(status, name, detail=""):
 
 def selfcheck_counts():
     return (sum(1 for c in checks if c[0] == "OK"),
-            sum(1 for c in checks if c[0] == "WARN"),
             sum(1 for c in checks if c[0] == "FAIL"))
 
 
 def print_selfcheck():
     syslog.info("=" * 70)
-    syslog.info("SYSTEM SELF-CHECK")
+    syslog.info("SYSTEM LOGS")
     syslog.info("-" * 70)
     for status, name, detail in sorted(checks, key=lambda c: _ORDER.index(c[1])
                                        if c[1] in _ORDER else len(_ORDER)):
         syslog.log(_LVL[status], "[%s] %-16s %s", _TAG[status], name, detail)
-    n_ok, n_warn, n_fail = selfcheck_counts()
+    n_ok, n_fail = selfcheck_counts()
     syslog.info("-" * 70)
-    syslog.info("RESULT: %d OK, %d WARN, %d FAIL", n_ok, n_warn, n_fail)
+    syslog.info("RESULT: %d OK, %d FAIL", n_ok, n_fail)
     syslog.info("=" * 70)
 
 
@@ -501,7 +500,7 @@ try:
             if _n_rows != 4 + len(CLASSES):
                 log_error(f"[WARN] Model has {_n_rows - 4} classes but CLASSES has "
                           f"{len(CLASSES)} - this may be the wrong model file", logging.WARNING)
-                check("WARN", "Model", f"{os.path.basename(MODEL_PATH)} has {_n_rows - 4} classes, "
+                check("FAIL", "Model", f"{os.path.basename(MODEL_PATH)} has {_n_rows - 4} classes, "
                                        f"CLASSES expects {len(CLASSES)} - wrong model file?")
             else:
                 check("OK", "Model", f"{os.path.basename(MODEL_PATH)} ({size_mb:.1f} MB) loaded, "
@@ -574,18 +573,16 @@ try:
                 _notes.append(f"{len(ctrl_bad)} camera control(s) not applied")
             if (_w, _h) != tuple(RESOLUTION):
                 _notes.append(f"resolution is {_w}x{_h}, requested {RESOLUTION[0]}x{RESOLUTION[1]}")
-            if _fps < 0.6 * FRAMERATE:
-                _notes.append(f"low read rate (requested {FRAMERATE} fps)")
             if _bright < 8:
                 _notes.append("image almost black (lens covered / no light?)")
             elif _bright > 247:
                 _notes.append("image almost white (overexposed?)")
-            check("WARN" if _notes else "OK", "Camera",
+            check("FAIL" if _notes else "OK", "Camera",
                   f"{_w}x{_h} MJPG, {_fps:.1f} fps read rate, brightness {_bright:.0f}/255"
                   + (("; " + "; ".join(_notes)) if _notes else ""))
         syslog.info("Camera ready")
     else:
-        check("SKIP", "Camera", "not opened (no model loaded, so detection is off)")
+        check("FAIL", "Camera", "not opened (no model loaded, so detection is off)")
 
     if lcd_ok:
         lcd_show("System Ready", "Press Start")
@@ -864,7 +861,7 @@ def chk_lcd():
         return ("FAIL", f"init failed ({lcd_err}); no display, but the sorter still runs")
     p = i2c_probe(LCD_ADDRESS)
     if p is False:
-        return ("WARN", f"init ok but 0x{LCD_ADDRESS:02X} not seen by i2cdetect")
+        return ("FAIL", f"init ok but 0x{LCD_ADDRESS:02X} not seen by i2cdetect")
     return ("OK", f"16x2 init ok, 0x{LCD_ADDRESS:02X}")
 
 
@@ -877,7 +874,7 @@ def chk_buttons():
         elif v == 0:
             bad.append(f"{label} GPIO{pin} reads LOW (held, shorted or miswired)")
     if bad:
-        return ("WARN", "; ".join(bad))
+        return ("FAIL", "; ".join(bad))
     return ("OK", f"Start GPIO{START_BUTTON_PIN} and Shutdown GPIO{SHUTDOWN_BUTTON_PIN} idle HIGH")
 
 
@@ -888,7 +885,7 @@ def run_selftest():
             if r:
                 check(r[0], name, r[1])
         except Exception as e:
-            check("WARN", name, f"self-check itself failed: {e!r}")
+            check("FAIL", name, f"self-check itself failed: {e!r}")
     print_selfcheck()
     if interpreter is None:
         syslog.error("DETECTION IS OFF: relays, buttons and LCD work, but no pulp will be "
@@ -992,7 +989,7 @@ def reopen_camera():
 #   Shutdown button press (on release) during FEEDING/SORTING aborts to IDLE.
 state = "IDLE"
 phase = ""                  # "DISPENSE" or "BELT" while state == "SORTING"
-idle_title = ""             # only used for the "Camera Error" overlay on the Idle screen
+idle_title = ""             # Idle line 1 override: "Camera Error", or "Last G:# R:#" after a finished batch
 dispenser_end = 0.0
 belt_end = 0.0
 last_confirm_t = 0.0        # last time a new pulp was confirmed (BELT stage)
@@ -1274,6 +1271,10 @@ while not stop_event.is_set():
                             EMPTY_WINDOW_SEC)
                 log_batch_end("belt empty")
                 all_off()
+                # Idle screen line 1 shows this batch's final count until the next
+                # Start (counts persist in the tracker until then). 16 columns max.
+                idle_title = f"Last G:{tracker.counts[0]} R:{tracker.counts[1]}"
+                last_lcd = 0.0
                 state = "IDLE"
                 continue
 

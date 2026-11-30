@@ -18,7 +18,8 @@ A 16×2 I2C LCD displays the system status and detection counts.
 - Start button and Safe Shutdown button.
 - Emergency-stop button **and** latching enable switch (see [Stop inputs](#stop-inputs)).
 - Camera dropout recovery.
-- Automatic return to IDLE after 20 seconds without newly confirmed pulp during the belt stage.
+- Automatic return to IDLE after 30 seconds without newly confirmed pulp during the belt stage.
+- After a finished batch, the Idle screen shows the final count (`Last G:# R:#`) until the next Start.
 - Start-up self-check and periodic `[HEALTH]` log lines, written to the console and `system.log`.
 
 ---
@@ -210,7 +211,7 @@ If the old overlay was previously added, remove it from `/boot/firmware/config.t
 The script loads the model from:
 
 ```text
-~/cacao_pulp/models/v6.tflite
+~/cacao_pulp/models/v8.tflite
 ```
 
 This is set by `MODEL_PATH` in `main.py`. If you deploy a different model, change `MODEL_PATH` (or rename the file).
@@ -296,7 +297,7 @@ IDLE --Start--> FEEDING <--Start--> SORTING --> IDLE
 
 | State | Relays | LCD | Notes |
 |---|---|---|---|
-| IDLE | All off | `System Ready` / `Press Start` | Waiting for Start. Hold Shutdown 2 s to power off the Pi. |
+| IDLE | All off | `System Ready` / `Press Start` | Waiting for Start. Hold Shutdown 2 s to power off the Pi. After a batch that ended normally (belt empty), line 1 shows `Last G:n R:n` instead of `System Ready` until the next Start. |
 | FEEDING | Cracker + dispenser + conveyor on | `Feeding` / `G:n R:n` | Detection active. Start switches to SORTING. |
 | SORTING, stage 1 (DISPENSE) | Dispenser + conveyor on, cracker off | `Sorting` / `G:n R:n` | Runs for `DISPENSER_SEC`. |
 | SORTING, stage 2 (BELT) | Conveyor only | `Sorting` / `G:n R:n` | Runs until no newly confirmed pulp for `EMPTY_WINDOW_SEC`, then IDLE. |
@@ -318,25 +319,25 @@ Pressing the **Shutdown button** (a plain press, acted on at release) during FEE
 - Confirmed rejects activate the servo kicker.
 - Pending or unconfirmed detections do not reset the empty-window timer.
 
-### 20-second empty-window behavior
+### 30-second empty-window behavior
 
 ```python
-EMPTY_WINDOW_SEC = 20.0
+EMPTY_WINDOW_SEC = 30.0
 ```
 
 - The timer starts when the dispenser turns off, so it never runs while the dispenser is on.
 - Each newly confirmed good or reject count resets the timer.
 - Yellow (pending) detections do not reset the timer.
-- If no new confirmed pulp is detected for 20 seconds, the system turns off all outputs and returns to IDLE.
+- If no new confirmed pulp is detected for 30 seconds, the system turns off all outputs and returns to IDLE.
 - `BELT_SEC` (currently `160.0` seconds) is a fixed-timer fallback used **only** when there is no camera/model. It is not the normal belt-stage limit.
 
 ### Detection and tracking
 
 - Only pulp inside the detection zone is detected. The zone is a crop of `CROP_W × CROP_H` = `416 × 470` base pixels (640×480 units) anchored to the top edge of the frame, and is resized to the model input.
-- A pulp's class is decided by confidence-weighted voting over its first frames (`CONFIRM_FRAMES = 1`) and is confirmed once one class holds at least `CLASS_AGREE` (`0.65`) of the votes.
+- A pulp's class is decided by confidence-weighted voting over its first frames (`CONFIRM_FRAMES = 3`) and is confirmed once it has been seen that many times and one class holds at least `CLASS_AGREE` (`0.25`) of the votes. With only two classes the leading class always holds at least 0.5 of the votes, so at `0.25` the agreement check never blocks confirmation; raise `CLASS_AGREE` (for example to `0.65`) if you want a pulp to stay pending until the model is consistent.
 - After confirmation the class never changes. The track survives short dropouts (`CONFIRMED_MAX_MISSED = 6` frames) so a pulp is not counted twice, and extra boxes on a confirmed pulp are ignored.
 - A confirmed reject triggers the servo once its box touches the trigger line (`TRIGGER_LINE_OFFSET = 465` px from the top of the zone).
-- Detection settings: `CONF_THRESHOLD = 0.5`, `NMS_THRESHOLD = 0.4`, `NUM_THREADS = 3`.
+- Detection settings: `CONF_THRESHOLD = 0.25`, `NMS_THRESHOLD = 0.4`, `NUM_THREADS = 3`. Unconfirmed tracks survive `MAX_MISSED = 4` frames without a match.
 
 ### Latency compensation and kick delay
 
@@ -357,7 +358,7 @@ The default is `0` (off). `KICK_DELAY_SEC` is also still `0.0`; set it from the 
 | `CAM_ABORT_SEC` | 15.0 s | Batch aborted, back to IDLE with `Camera Error` on the LCD. |
 
 - During the DISPENSE stage the countdown pauses, so no dispenser time is lost.
-- During the BELT stage the empty window restarts at a full 20 seconds after recovery.
+- During the BELT stage the empty window restarts at a full 30 seconds after recovery.
 - Tracks are not advanced across the pause.
 
 The webcam is also looked up by its `/dev/v4l/by-id/...` path when reopening; check `CAM_BY_ID` in `main.py` if you change the camera.
@@ -388,7 +389,7 @@ A short table is printed to the console and `system.log` at boot (it is **not** 
 | Model | File found, loaded, input size and class count correct. |
 | Camera | Opens, delivers frames, resolution, read rate and brightness (and any camera controls that failed to apply). |
 
-Statuses are `OK`, `WARN`, `FAIL` and `SKIP`. A FAIL does not stop boot (except a failed hardware init, which shows `Init Failed` on the LCD); it only reports which part is not working.
+Statuses are `OK` and `FAIL`. A FAIL does not stop boot (except a failed hardware init, which shows `Init Failed` on the LCD); it only reports which part is not working.
 
 **Limits:** relays and the servo have no feedback line, so the log shows the *commanded* state, not a measured one. Confirm relays by their LEDs and the servo by eye. The self-check never switches a relay or moves the servo.
 
@@ -495,6 +496,7 @@ Check `system.log` first; it records the self-check and every state change.
 | Start does nothing | A stop input is active (check the LCD and the `[BUTTON]` / `[ESTOP]` log lines). |
 | LCD shows "Camera problem" | Camera stopped delivering frames. Check the USB cable and port; the system retries and aborts after 15 s. |
 | LCD shows "Camera Error" on the idle screen | The last batch was aborted because the camera did not recover. Check the camera and restart the batch. |
+| LCD shows `Last G:# R:#` on the idle screen | Normal: the last batch finished (belt empty) with that many confirmed good and reject pulp. It clears when you press Start. It is not shown after a Shutdown-button abort or a camera abort. |
 | Could not open webcam | Stop the service and check `sudo lsof /dev/video0`. Confirm `DEVICE_INDEX` in `webcam_config.py`. |
 | Camera works manually but not at boot | Increase `ExecStartPre` delay and reload systemd. |
 | Conveyor does not turn on | Check relay wiring, motor supply, and active-LOW configuration in `components/motors.py`. |
@@ -502,17 +504,17 @@ Check `system.log` first; it records the self-check and every state change.
 | Servo does not kick correctly | Check GPIO12, separate 5 V supply, common GND, and mechanical clearance. Check that the belt speed / `KICK_DELAY_SEC` are set. |
 | Rejects are kicked late or early | Set `BELT_SPEED` and `KICK_DELAY_SEC`; check `TRIGGER_LINE_OFFSET`. |
 | Safe Shutdown button does nothing | Check GPIO17 wiring, the 2-second hold in IDLE, and sudoers permission. Confirm the GPIO17 shutdown overlay is not enabled. During a batch the button aborts to IDLE instead. |
-| Model fails to load / no detection | Check `MODEL_PATH`, model filename, virtual environment, and LiteRT installation. The self-check shows `Model` and `Camera` as FAIL/SKIP and the log states "DETECTION IS OFF". |
+| Model fails to load / no detection | Check `MODEL_PATH`, model filename, virtual environment, and LiteRT installation. The self-check shows `Model` and/or `Camera` as FAIL and the log states "DETECTION IS OFF". |
 | Detection is inaccurate | Verify the loaded model, the camera crop, lighting, and confidence threshold. Use `DEBUG_SCORES=1` to see raw scores and the exact model input image. |
 | Script exits immediately | Inspect `~/cacao_pulp/error.log`, `system.log` and `sudo journalctl -u cacao-sorter.service`. |
-| System returns to IDLE unexpectedly | Check confirmed detection counts, the 20-second empty-window timer, camera recovery, and the Shutdown button (a press during a batch aborts it). |
+| System returns to IDLE unexpectedly | Check confirmed detection counts, the 30-second empty-window timer, camera recovery, and the Shutdown button (a press during a batch aborts it). |
 | `[HEALTH]` warns about CPU temperature or power | Improve cooling or use a better power supply; under-voltage can cause camera dropouts. |
 
 ---
 
 ## Model and Dataset
 
-The script currently loads **`models/v6.tflite`**.
+The script currently loads **`models/v8.tflite`**.
 
 The training dataset uses two classes:
 
@@ -525,7 +527,7 @@ The class order must match `CLASSES` in `main.py`.
 
 ### V3 reference results
 
-The following were recorded for the earlier **V3** model. Dataset and metrics for V6 have not been added here yet.
+The following were recorded for the earlier **V3** model. Dataset and metrics for V8 have not been added here yet.
 
 - 1,003 images total.
 - 751 training images.
@@ -548,21 +550,21 @@ These are dataset validation results, not guaranteed real-world sorting accuracy
 
 ## Project Status and Testing
 
-The latest software changes (V6 model, enable switch, new logging and self-check, updated state machine) still require hardware testing.
+The latest software changes (V8 model, enable switch, new logging and self-check, updated state machine) still require hardware testing.
 
 Before production operation, verify:
 
-- [ ] The intended model (`v6.tflite`) loads on startup and the self-check shows `Model` OK.
+- [ ] The intended model (`v8.tflite`) loads on startup and the self-check shows `Model` OK.
 - [ ] Camera crop and model input are configured correctly.
 - [ ] Conveyor, cracker, and dispenser relays operate correctly.
 - [ ] Servo returns to its 90° rest position.
 - [ ] `BELT_SPEED` and `KICK_DELAY_SEC` are measured and set.
 - [ ] Confirmed good and reject detections update the counts correctly.
-- [ ] Pending detections do not reset the 20-second timer.
+- [ ] Pending detections do not reset the 30-second timer.
 - [ ] Confirmed detections reset the timer.
-- [ ] The system returns to IDLE after 20 seconds without confirmed pulp.
+- [ ] The system returns to IDLE after 30 seconds without confirmed pulp.
 - [ ] Start during SORTING returns to FEEDING, and the next Start restarts both timers.
-- [ ] Camera recovery restarts the full 20-second window and does not lose dispenser time.
+- [ ] Camera recovery restarts the full 30-second window and does not lose dispenser time.
 - [ ] Camera/model-unavailable fallback timeout works.
 - [ ] Shutdown button aborts a batch when pressed during FEEDING/SORTING.
 - [ ] Safe Shutdown works with a 2-second hold in IDLE.
