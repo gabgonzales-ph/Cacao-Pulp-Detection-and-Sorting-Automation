@@ -52,6 +52,12 @@
 # track survives longer dropouts (no respawn / double count), and extra boxes
 # landing on a confirmed pulp are ignored.
 #
+# Latency compensation: inference takes ~0.1-0.5 s, so a detection describes where
+# the pulp WAS when its frame was captured. Each frame is time-stamped; boxes are
+# moved forward by BELT_SPEED_PX_S x age (for drawing and for the trigger line) and
+# tracks are advanced between detections so matching still works on a moving belt.
+# BELT_SPEED_PX_S = 0 turns this off.
+#
 # System logging and self-check (added):
 #   - Every message goes to the console AND to system.log (rotating, 2 MB x 5,
 #     next to main.py). Warnings/errors are also appended to error.log as before.
@@ -263,7 +269,7 @@ CONF_THRESHOLD = 0.5       # minimum model confidence (0-1) to count a detection
 NMS_THRESHOLD  = 0.4
 NUM_THREADS    = 3
 
-CONFIRM_FRAMES = 3        # frames a pulp must be seen before it is counted
+CONFIRM_FRAMES = 1        # frames a pulp must be seen before it is counted
 CLASS_AGREE    = 0.65       # winning class needs this share of the confidence-weighted votes to confirm
 PROXIMITY_PX   = 80        # max centre distance to match a detection to a track
 MAX_MISSED     = 4         # frames an UNCONFIRMED track survives with no match
@@ -279,8 +285,8 @@ LCD_INTERVAL = 0.25        # seconds between LCD refreshes (I2C writes are slow)
 # The V2 model was trained on 416x416 centre crops of the 640x480 frame. Keep these
 # equal to CROP_SIZE / CROP_OFFSET in capture.py. Only pulp inside this box is
 # detected, so the belt must pass through it. Drawn in cyan with SHOW_PREVIEW=1.
-CROP_W, CROP_H = 416, 423
-CROP_OFFSET    = (0, 0)    # (dx, dy) shift from the exact centre
+CROP_W, CROP_H = 416, 470
+CROP_OFFSET    = (0, -240)    # large negative dy = clamped to the top edge (y0 = 0)
 # These are in BASE_RESOLUTION pixels (640x480). At a higher capture resolution
 # the box, offset and trigger line are scaled up (width / BASE_W), so the same
 # view of the belt is used; the crop is resized to the model's 416x416 input.
@@ -290,13 +296,18 @@ BASE_W, BASE_H = 640, 480   # the resolution the model's 416x416 box was defined
 # ─── Reject trigger line ─────────────────────────────────────────────────────
 # A confirmed reject triggers the kicker once its box touches this horizontal
 # line. 0 = top edge of the zone; raise to move it down (pixels). Drawn white.
-TRIGGER_LINE_OFFSET = 416
+TRIGGER_LINE_OFFSET = 465
 
 # ─── Batch settings ──────────────────────────────────────────────────────────
 DISPENSER_SEC  = 120.0     # SORTING stage 1: dispenser + conveyor run this long
 BELT_SEC       = 160.0     # SORTING stage 2 fallback ONLY when there is no camera/model
 EMPTY_WINDOW_SEC = 20.0    # SORTING stage 2: no new confirmed pulp this long -> belt stops, IDLE
 KICK_DELAY_SEC = 0.0       # TODO: camera-to-kicker distance / belt speed
+# Belt speed in BASE pixels per second (640x480 units), +y = pulp moves DOWN the image,
+# negative = up. Measure: time one pulp across the cyan zone, speed = CROP_H / seconds.
+# Override without editing: BELT_SPEED=120 python main.py. 0 = no lag compensation.
+BELT_SPEED_PX_S = float(os.environ.get("BELT_SPEED", "0"))
+MAX_LAG_SEC     = 1.0      # never extrapolate further than this (stale detections)
 
 # ─── Camera failure handling (same as coffee) ────────────────────────────────
 CAM_PAUSE_SEC  = 0.5       # no frame this long -> stop the belt
@@ -474,8 +485,8 @@ syslog.info("=" * 70)
 syslog.info("Cacao pulp sorter starting (pid %d, user %s)", os.getpid(), os.environ.get("USER", "?"))
 syslog.info("Model %s | crop %dx%d | conf %.2f nms %.2f | confirm %d frames agree %.2f",
             MODEL_PATH, CROP_W, CROP_H, CONF_THRESHOLD, NMS_THRESHOLD, CONFIRM_FRAMES, CLASS_AGREE)
-syslog.info("Dispenser %.0f s | empty window %.0f s | kick delay %.2f s | log %s",
-            DISPENSER_SEC, EMPTY_WINDOW_SEC, KICK_DELAY_SEC, SYSTEM_LOG)
+syslog.info("Dispenser %.0f s | empty window %.0f s | kick delay %.2f s | belt %.0f px/s | log %s",
+            DISPENSER_SEC, EMPTY_WINDOW_SEC, KICK_DELAY_SEC, BELT_SPEED_PX_S, SYSTEM_LOG)
 
 try:
     try:
@@ -652,6 +663,14 @@ class PulpTracker:
     def reset(self):
         self.pool = []
         self.counts = {0: 0, 1: 0}
+
+    def advance(self, dy):
+        """Move every track by dy base-pixels (belt motion since the last detection)."""
+        if not dy:
+            return
+        for e in self.pool:
+            x1, y1, x2, y2 = e["box"]
+            e["box"] = [x1, y1 + dy, x2, y2 + dy]
 
     @staticmethod
     def _center(box):
@@ -968,6 +987,13 @@ def chk_kick():
     return ("OK", f"KICK_DELAY_SEC = {KICK_DELAY_SEC:.2f} s")
 
 
+def chk_belt_speed():
+    if BELT_SPEED_PX_S == 0.0:
+        return ("INFO", "BELT_SPEED_PX_S = 0: lag compensation OFF (boxes trail the pulp by the "
+                        "inference time). Measure the belt speed and set it.")
+    return ("OK", f"BELT_SPEED_PX_S = {BELT_SPEED_PX_S:.0f} base-px/s (lag compensation on)")
+
+
 def chk_power():
     temp = cpu_temp_c()
     flags = throttle_flags()
@@ -1035,7 +1061,8 @@ def run_selftest():
                      ("E-stop button", chk_estop_button), ("Enable switch", chk_enable_switch),
                      ("Stop logic", chk_stop_logic), ("Inference", chk_inference),
                      ("Crop vs model", chk_crop), ("Trigger line", chk_trigger),
-                     ("Kick delay", chk_kick), ("Power / thermal", chk_power),
+                     ("Kick delay", chk_kick), ("Belt speed", chk_belt_speed),
+                     ("Power / thermal", chk_power),
                      ("Disk", chk_disk), ("Shutdown overlay", chk_overlay),
                      ("Shutdown perm", chk_shutdown_perm), ("Software", chk_software)):
         try:
@@ -1070,7 +1097,7 @@ inf_stats = {"count": 0, "errors": 0, "ms_avg": 0.0, "last_ms": 0.0, "last_t": 0
 def inference_worker():
     while not stop_event.is_set():
         try:
-            frame = frame_queue.get(timeout=1.0)
+            frame, t_cap = frame_queue.get(timeout=1.0)
         except queue.Empty:
             continue
         t0 = time.time()
@@ -1093,7 +1120,7 @@ def inference_worker():
                 detection_queue.get_nowait()
             except queue.Empty:
                 pass
-        detection_queue.put(dets)
+        detection_queue.put((dets, t_cap))
         if dets:
             syslog.debug("[DETECTIONS] %d raw found (inference %.0f ms): %s", len(dets), inf_ms,
                          ", ".join(f"{d['class_name']} {d['confidence']:.2f}" for d in dets))
@@ -1161,6 +1188,7 @@ belt_end = 0.0
 last_confirm_t = 0.0        # last time a new pulp was confirmed (BELT stage)
 last_total = 0              # tracker good+reject total at that time
 tracked = []
+last_cap_t = 0.0            # capture time of the newest detection result (0 = none yet)
 fps_counter, fps_timer, current_fps = 0, time.time(), 0.0
 last_lcd = 0.0
 cam_fail_since = None
@@ -1279,13 +1307,14 @@ def abort_to_idle():
     (all relays off, back to IDLE) plus pending kicks cleared and the timers,
     tracker and G/R counts reset."""
     global state, phase, idle_title, dispenser_end, belt_end, tracked
-    global cam_fail_since, cam_paused, last_lcd
+    global cam_fail_since, cam_paused, last_lcd, last_cap_t
     syslog.warning("[STATE] Shutdown button pressed during %s - batch aborted, back to Idle", state)
     log_batch_end("aborted by Shutdown button")
     all_off()
     clear_pending()
     tracker.reset()                      # clears tracks and G/R counts
     tracked = []
+    last_cap_t = 0.0
     _drain(frame_queue)
     _drain(detection_queue)
     phase = ""
@@ -1364,6 +1393,7 @@ while not stop_event.is_set():
             syslog.info("[STATE] Start pressed - Feeding")
             tracker.reset()
             tracked = []
+            last_cap_t = 0.0
             kick_count = 0
             batch_start_t = time.time()
             inf_stats["last_t"] = time.time()    # restart the stalled-inference timer
@@ -1462,6 +1492,7 @@ while not stop_event.is_set():
                 log_batch_end("camera abort")
                 motors_off()
                 tracker.pool, tracked = [], []
+                last_cap_t = 0.0
                 cam_fail_since, cam_paused = None, False
                 clear_pending()
                 idle_title = "Camera Error"
@@ -1484,20 +1515,33 @@ while not stop_event.is_set():
                         last_total = tracker.counts[0] + tracker.counts[1]
                 apply_outputs()
                 cam_paused = False
+                last_cap_t = 0.0                 # don't advance tracks across the pause
 
     # ── Detection ───────────────────────────────────────────────────────────
     if frame is not None:
         if frame_queue.empty():
-            frame_queue.put(frame.copy())
+            frame_queue.put((frame.copy(), time.time()))
         s = frame.shape[1] / BASE_W          # frame pixels per base pixel
         zx0, zy0, zw, zh = get_crop_box(frame.shape[1], frame.shape[0])
         line_y = zy0 / s + TRIGGER_LINE_OFFSET    # base units, like the boxes
 
         if not detection_queue.empty():
-            tracked = tracker.update(detection_queue.get_nowait(), line_y)
+            dets, t_cap = detection_queue.get_nowait()
+            if last_cap_t:
+                # belt motion between the previous detection frame and this one
+                tracker.advance(BELT_SPEED_PX_S * min(t_cap - last_cap_t, MAX_LAG_SEC))
+            last_cap_t = t_cap
+            lag = min(time.time() - t_cap, MAX_LAG_SEC)
+            # boxes are as of t_cap: shifting the line up by v*lag is the same as
+            # shifting the boxes down by v*lag, so the kick fires on time.
+            tracked = tracker.update(dets, line_y - BELT_SPEED_PX_S * lag)
 
+        # Draw boxes where the pulp is NOW, not where it was when the frame was captured.
+        dy_draw = (BELT_SPEED_PX_S * min(time.time() - last_cap_t, MAX_LAG_SEC)
+                   if last_cap_t else 0.0)
         for b in tracked:
-            x1, y1, x2, y2 = (int(v * s) for v in b["box"])   # base -> frame pixels
+            bx1, by1, bx2, by2 = b["box"]
+            x1, y1, x2, y2 = (int(v * s) for v in (bx1, by1 + dy_draw, bx2, by2 + dy_draw))
             if not b["confirmed"]:
                 color = COLOR_PENDING
                 status = f"? {b['class_name']} {b['confidence']:.2f} ({b['hits']}/{CONFIRM_FRAMES})"
