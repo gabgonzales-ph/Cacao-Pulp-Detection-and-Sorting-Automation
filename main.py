@@ -51,13 +51,114 @@
 # CLASS_AGREE of the votes. After confirmation the class never changes, the
 # track survives longer dropouts (no respawn / double count), and extra boxes
 # landing on a confirmed pulp are ignored.
+#
+# System logging and self-check (added):
+#   - Every message goes to the console AND to system.log (rotating, 2 MB x 5,
+#     next to main.py). Warnings/errors are also appended to error.log as before.
+#     VERBOSE=1 shows debug lines (per-inference detections, per-second FPS,
+#     camera control values) on the console too; the file always keeps them.
+#   - At start-up a SELF-CHECK table is printed: LCD, buttons, stop inputs,
+#     relays, servo, model, camera, camera controls, a timed test inference,
+#     config sanity, CPU temperature / power, disk, shutdown permission.
+#     Statuses: OK / WARN / FAIL / SKIP / INFO. A FAIL does not stop boot; it
+#     is reported so you can see exactly which part is not working.
+#   - While running, a [HEALTH] line is printed every HEALTH_INTERVAL_SEC
+#     (every HEALTH_IDLE_INTERVAL_SEC in IDLE) with state, stop inputs, camera,
+#     inference thread, LCD, commanded relay states, counts and CPU/power, plus
+#     rate-limited warnings (inference stalled, low FPS, hot, under-voltage).
+#   - State changes, button presses, stop-input changes, relay changes, camera
+#     dropouts, confirmations, kicks and a per-batch summary are all logged.
+#   LIMITS: relays and the servo have no feedback line, so the log shows the
+#   state that was COMMANDED, not a measured one. The self-check never switches
+#   a relay or moves the servo.
 
+import logging
 import os
 import queue
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
+from logging.handlers import RotatingFileHandler
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ERROR_LOG = os.path.join(HERE, "error.log")
+SYSTEM_LOG = os.path.join(HERE, "system.log")
+
+# ─── Logging / health settings ───────────────────────────────────────────────
+HEALTH_INTERVAL_SEC = float(os.environ.get("HEALTH_INTERVAL", "10"))   # while FEEDING/SORTING
+HEALTH_IDLE_INTERVAL_SEC = 60.0     # while IDLE
+VERBOSE = os.environ.get("VERBOSE", "0") == "1"
+INF_WARN_MS = 250.0         # self-check: slower than this per frame is flagged
+INF_STALE_SEC = 5.0         # running: no finished inference this long = warning
+LOW_FPS_WARN = 5.0          # running: main-loop FPS below this = warning
+TEMP_WARN_C = 75.0          # Pi 4 starts throttling near 80 C
+
+syslog = logging.getLogger("cacao")
+syslog.setLevel(logging.DEBUG)
+syslog.propagate = False
+_console = logging.StreamHandler(sys.stdout)
+_console.setLevel(logging.DEBUG if VERBOSE else logging.INFO)
+_console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%H:%M:%S"))
+syslog.addHandler(_console)
+try:
+    _file = RotatingFileHandler(SYSTEM_LOG, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    _file.setLevel(logging.DEBUG)
+    _file.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s",
+                                         "%Y-%m-%d %H:%M:%S"))
+    syslog.addHandler(_file)
+except Exception as _e:
+    print(f"[WARN] cannot open {SYSTEM_LOG}: {_e!r} - logging to console only")
+
+
+def log_error(msg, level=logging.ERROR):
+    """Log to console + system.log, and append to error.log (as before)."""
+    syslog.log(level, msg)
+    try:
+        with open(ERROR_LOG, "a") as f:
+            f.write(f"{time.ctime()}: {msg}\n")
+    except Exception:
+        pass
+
+
+_last_warn = {}
+
+
+def warn_limited(key, msg, interval=30.0, level=logging.WARNING):
+    """Log a repeating condition at most once per `interval` seconds."""
+    t = time.time()
+    if t - _last_warn.get(key, 0.0) >= interval:
+        _last_warn[key] = t
+        syslog.log(level, msg)
+
+
+def _excepthook(exc_type, exc, tb):
+    """Uncaught exception: log the traceback and force the relays off."""
+    syslog.critical("UNCAUGHT EXCEPTION - switching relays off", exc_info=(exc_type, exc, tb))
+    try:
+        fn = globals().get("_all_off")
+        if fn:
+            fn()
+    except Exception:
+        pass
+    try:
+        with open(ERROR_LOG, "a") as f:
+            f.write(f"{time.ctime()}: UNCAUGHT EXCEPTION {exc_type.__name__}: {exc}\n")
+    except Exception:
+        pass
+
+
+sys.excepthook = _excepthook
+
+
+def _thread_excepthook(args):
+    syslog.error("Thread %s crashed: %r", getattr(args.thread, "name", "?"), args.exc_value,
+                 exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+
+threading.excepthook = _thread_excepthook
 
 import cv2
 import numpy as np
@@ -67,22 +168,84 @@ from webcam_config import (DEVICE_INDEX, RESOLUTION, FRAMERATE,
 from components.buttons import (setup_buttons, start_pressed, shutdown_event,
                                 cleanup_buttons)
 from components.estop import setup_estop, estop_active, estop_cause
-from components.motors import (setup_motors, all_on, all_off, motors_on,
-                               cracker_off, dispenser_on, cleanup_motors)
+from components.motors import (setup_motors, all_on as _all_on, all_off as _all_off,
+                               motors_on as _motors_on, cracker_off as _cracker_off,
+                               dispenser_on as _dispenser_on, cleanup_motors)
 try:
-    from components.motors import dispenser_off
+    from components.motors import dispenser_off as _dispenser_off
 except ImportError:
-    def dispenser_off():
+    _dispenser_off = None
+from components.rejector import (setup_rejector, schedule_kick,
+                                 clear_pending, cleanup_rejector)
+from components.lcd import setup_lcd, lcd_show as _lcd_show, lcd_clear as _lcd_clear
+
+# Pin numbers / constants used only by the self-check (fallbacks = documented values).
+try:
+    from components.buttons import START_BUTTON_PIN, SHUTDOWN_BUTTON_PIN
+except ImportError:
+    START_BUTTON_PIN, SHUTDOWN_BUTTON_PIN = 27, 17
+try:
+    from components.estop import (ESTOP_PIN, ENABLE_PIN, ESTOP_NORMALLY_CLOSED,
+                                  ENABLE_STOP_LEVEL)
+except ImportError:
+    ESTOP_PIN, ENABLE_PIN, ESTOP_NORMALLY_CLOSED, ENABLE_STOP_LEVEL = 5, 6, False, 1
+try:
+    from components.lcd import LCD_ADDRESS
+except ImportError:
+    LCD_ADDRESS = 0x27
+
+# ─── Relay wrappers: same behaviour, plus a log line whenever a relay changes ─
+# The state recorded here is the COMMANDED state (the relays give no feedback).
+relay_state = {"conveyor": None, "cracker": None, "dispenser": None}   # None = not set yet
+
+
+def _set_relays(**kw):
+    changed = []
+    for k, v in kw.items():
+        if relay_state[k] != v:
+            relay_state[k] = v
+            changed.append(f"{k} {'ON' if v else 'OFF'}")
+    if changed:
+        syslog.info("[RELAY] commanded: %s", ", ".join(changed))
+
+
+def all_on():
+    _all_on()
+    _set_relays(conveyor=True, cracker=True, dispenser=True)
+
+
+def all_off():
+    _all_off()
+    _set_relays(conveyor=False, cracker=False, dispenser=False)
+
+
+def motors_on():                     # conveyor only
+    _motors_on()
+    _set_relays(conveyor=True)
+
+
+def cracker_off():
+    _cracker_off()
+    _set_relays(cracker=False)
+
+
+def dispenser_on():
+    _dispenser_on()
+    _set_relays(dispenser=True)
+
+
+def dispenser_off():
+    if _dispenser_off is not None:
+        _dispenser_off()
+        _set_relays(dispenser=False)
+    else:
         # Fallback if motors.py has no per-relay dispenser_off:
         # everything off, then conveyor back on.
         all_off()
         motors_on()
-motors_off = all_off
-from components.rejector import (setup_rejector, schedule_kick,
-                                 clear_pending, cleanup_rejector)
-from components.lcd import setup_lcd, lcd_show, lcd_clear
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+
+motors_off = all_off
 
 # ─── Debug / Display Toggle ──────────────────────────────────────────────────
 # SHOW_PREVIEW=1 when running manually with a display. Leave unset under systemd.
@@ -93,7 +256,7 @@ PREVIEW_WIDTH = 640        # preview window width; the frame is shrunk to this f
 DEBUG_SCORES = os.environ.get("DEBUG_SCORES", "0") == "1"
 
 # ─── Model / detection settings (same values as the coffee project) ──────────
-MODEL_PATH     = os.path.join(HERE, "models", "v3.tflite")
+MODEL_PATH     = os.path.join(HERE, "models", "v5.tflite")
 CLASSES        = {0: "good", 1: "reject"}      # same order as training data.yaml
 REJECT_CLASS   = 1
 CONF_THRESHOLD = 0.5       # minimum model confidence (0-1) to count a detection; tune on the belt
@@ -141,16 +304,120 @@ CAM_REOPEN_SEC = 2.0       # then close/reopen the webcam (again every 4 s)
 CAM_ABORT_SEC  = 15.0      # give up, back to IDLE with "Camera Error"
 CAM_BY_ID = "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Webcam_Webcam-video-index0"
 
-ERROR_LOG = os.path.join(HERE, "error.log")
+
+# ─── Self-check registry and small system probes ─────────────────────────────
+checks = []                 # (status, name, detail); status: OK WARN FAIL SKIP INFO
+_TAG = {"OK": " OK ", "WARN": "WARN", "FAIL": "FAIL", "SKIP": "SKIP", "INFO": "INFO"}
+_LVL = {"OK": logging.INFO, "INFO": logging.INFO, "SKIP": logging.INFO,
+        "WARN": logging.WARNING, "FAIL": logging.ERROR}
 
 
-def log_error(msg):
-    print(msg)
+def check(status, name, detail=""):
+    checks.append((status, name, detail))
+
+
+def selfcheck_counts():
+    return (sum(1 for c in checks if c[0] == "OK"),
+            sum(1 for c in checks if c[0] == "WARN"),
+            sum(1 for c in checks if c[0] == "FAIL"))
+
+
+def print_selfcheck():
+    syslog.info("=" * 70)
+    syslog.info("SYSTEM SELF-CHECK")
+    syslog.info("-" * 70)
+    for status, name, detail in checks:
+        syslog.log(_LVL[status], "[%s] %-16s %s", _TAG[status], name, detail)
+    n_ok, n_warn, n_fail = selfcheck_counts()
+    syslog.info("-" * 70)
+    syslog.info("RESULT: %d OK, %d WARN, %d FAIL", n_ok, n_warn, n_fail)
+    syslog.info("=" * 70)
+
+
+def init_component(name, fn, detail_ok):
+    """Run a setup function; record OK, or FAIL and re-raise (same as before:
+    a hardware init failure still stops start-up with 'Init Failed')."""
     try:
-        with open(ERROR_LOG, "a") as f:
-            f.write(f"{time.ctime()}: {msg}\n")
+        fn()
+        check("OK", name, detail_ok)
+    except Exception as e:
+        check("FAIL", name, f"init error: {e!r}")
+        raise
+
+
+def read_pin(pin):
+    try:
+        import RPi.GPIO as GPIO
+        return int(GPIO.input(pin))
     except Exception:
-        pass
+        return None
+
+
+def i2c_probe(addr):
+    """True/False if i2cdetect sees the address, None if it cannot be probed."""
+    try:
+        r = subprocess.run(["i2cdetect", "-y", "1", hex(addr), hex(addr)],
+                           capture_output=True, text=True, timeout=3)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    want = f"{addr:02x}"
+    for line in r.stdout.splitlines():
+        toks = line.split()
+        if toks and toks[0].endswith(":"):
+            if any(t == want or t == "UU" for t in toks[1:]):
+                return True
+    return False
+
+
+def cpu_temp_c():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return int(f.read().strip()) / 1000.0
+    except Exception:
+        return None
+
+
+def throttle_flags():
+    """(active_now, happened_since_boot) as lists of names, or None if unavailable."""
+    try:
+        r = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True,
+                           text=True, timeout=2)
+        val = int(r.stdout.strip().split("=")[1], 16)
+    except Exception:
+        return None
+    names = {0: "under-voltage", 1: "freq-capped", 2: "throttled", 3: "temp-limit"}
+    now = [n for b, n in names.items() if val & (1 << b)]
+    past = [n for b, n in names.items() if val & (1 << (b + 16))]
+    return now, past
+
+
+def gpio_shutdown_overlay_present():
+    for p in ("/boot/firmware/config.txt", "/boot/config.txt"):
+        if os.path.exists(p):
+            try:
+                with open(p) as f:
+                    for line in f:
+                        if line.strip().startswith("dtoverlay=gpio-shutdown"):
+                            return True
+            except Exception:
+                return None
+            return False
+    return None
+
+
+def shutdown_permission():
+    """True/False/None: can this process run 'sudo -n shutdown'? (not executed)"""
+    try:
+        if os.geteuid() == 0:
+            return True
+        r = subprocess.run(["sudo", "-n", "-l"], capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            return False
+        return "shutdown" in r.stdout or "NOPASSWD: ALL" in r.stdout
+    except Exception:
+        return None
 
 
 # ─── Init ────────────────────────────────────────────────────────────────────
@@ -159,7 +426,7 @@ stop_event = threading.Event()
 
 def _handle_shutdown_signal(signum, frame):
     # systemd sends SIGTERM; make the main loop exit so cleanup actually runs.
-    print(f"[SIGNAL] Received signal {signum} - requesting clean shutdown")
+    syslog.warning("[SIGNAL] Received signal %s - requesting clean shutdown", signum)
     stop_event.set()
 
 
@@ -167,10 +434,48 @@ signal.signal(signal.SIGTERM, _handle_shutdown_signal)
 signal.signal(signal.SIGINT, _handle_shutdown_signal)
 
 lcd_ok = False
+lcd_err = None
+lcd_errors = 0              # consecutive LCD write errors
 interpreter = None          # None = no-model fallback
 cap = None
 img_w = img_h = 416
 channels_first = False
+selftest_frame = None       # a real camera frame kept for the start-up inference test
+t_boot = time.time()
+
+
+def lcd_show(*args):
+    """LCD write that can never crash the sorter (I2C errors are logged instead)."""
+    global lcd_errors
+    if not lcd_ok:
+        return
+    try:
+        _lcd_show(*args)
+        lcd_errors = 0
+    except Exception as e:
+        lcd_errors += 1
+        warn_limited("lcd", f"[LCD] write failed ({e!r}) - display may be disconnected; "
+                            f"the sorter keeps running", 60.0)
+
+
+def lcd_clear():
+    global lcd_errors
+    if not lcd_ok:
+        return
+    try:
+        _lcd_clear()
+        lcd_errors = 0
+    except Exception as e:
+        lcd_errors += 1
+        warn_limited("lcd", f"[LCD] clear failed ({e!r})", 60.0)
+
+
+syslog.info("=" * 70)
+syslog.info("Cacao pulp sorter starting (pid %d, user %s)", os.getpid(), os.environ.get("USER", "?"))
+syslog.info("Model %s | crop %dx%d | conf %.2f nms %.2f | confirm %d frames agree %.2f",
+            MODEL_PATH, CROP_W, CROP_H, CONF_THRESHOLD, NMS_THRESHOLD, CONFIRM_FRAMES, CLASS_AGREE)
+syslog.info("Dispenser %.0f s | empty window %.0f s | kick delay %.2f s | log %s",
+            DISPENSER_SEC, EMPTY_WINDOW_SEC, KICK_DELAY_SEC, SYSTEM_LOG)
 
 try:
     try:
@@ -178,16 +483,29 @@ try:
         lcd_ok = True
         lcd_show("Booting...")
     except Exception as e:
-        log_error(f"[WARN] LCD init failed: {e!r}")
+        lcd_err = repr(e)
+        log_error(f"[WARN] LCD init failed: {e!r}", logging.WARNING)
 
-    setup_buttons()
-    setup_estop()
-    setup_motors()
-    setup_rejector()
+    init_component("Buttons", setup_buttons,
+                   f"Start GPIO{START_BUTTON_PIN} and Shutdown GPIO{SHUTDOWN_BUTTON_PIN} configured")
+    init_component("Stop inputs", setup_estop,
+                   f"e-stop button GPIO{ESTOP_PIN} and enable switch GPIO{ENABLE_PIN} configured")
+
+    def _init_relays():
+        setup_motors()
+        all_off()
+    init_component("Relays", _init_relays,
+                   "3 relays commanded OFF (GPIO23/24/25, active-LOW); no feedback - "
+                   "confirm with the relay LEDs")
+    init_component("Servo kicker", setup_rejector,
+                   "initialized on GPIO12; no position feedback - confirm movement by eye")
 
     if not os.path.exists(MODEL_PATH):
-        log_error(f"[WARN] Model not found: {MODEL_PATH} - running without detection")
+        log_error(f"[WARN] Model not found: {MODEL_PATH} - running without detection",
+                  logging.WARNING)
+        check("FAIL", "Model", f"file not found: {MODEL_PATH} - NO DETECTION, no rejects will be kicked")
     else:
+        size_mb = os.path.getsize(MODEL_PATH) / 1e6
         try:
             from ai_edge_litert.interpreter import Interpreter
             interpreter = Interpreter(model_path=MODEL_PATH, num_threads=NUM_THREADS)
@@ -199,21 +517,30 @@ try:
             channels_first = _s[1] == 3 and _s[3] != 3
             img_h, img_w = (_s[2], _s[3]) if channels_first else (_s[1], _s[2])
             _n_rows = int(out_det["shape"][1])
-            print(f"Model output shape: {[int(v) for v in out_det['shape']]} "
-                  f"({_n_rows - 4} classes; CLASSES has {len(CLASSES)})")
+            syslog.info("Model output shape: %s (%d classes; CLASSES has %d)",
+                        [int(v) for v in out_det["shape"]], _n_rows - 4, len(CLASSES))
             if _n_rows != 4 + len(CLASSES):
                 log_error(f"[WARN] Model has {_n_rows - 4} classes but CLASSES has "
-                          f"{len(CLASSES)} - this may be the wrong model file")
-            print(f"Model loaded - input: {img_w}x{img_h} "
-                  f"({'channels-first' if channels_first else 'channels-last'}), "
-                  f"threads={NUM_THREADS}")
+                          f"{len(CLASSES)} - this may be the wrong model file", logging.WARNING)
+                check("WARN", "Model", f"{os.path.basename(MODEL_PATH)} has {_n_rows - 4} classes, "
+                                       f"CLASSES expects {len(CLASSES)} - wrong model file?")
+            else:
+                check("OK", "Model", f"{os.path.basename(MODEL_PATH)} ({size_mb:.1f} MB) loaded, "
+                                     f"input {img_w}x{img_h} "
+                                     f"{'channels-first' if channels_first else 'channels-last'}, "
+                                     f"{_n_rows - 4} classes, {NUM_THREADS} threads")
         except Exception as e:
             interpreter = None
-            log_error(f"[WARN] Model failed to load: {e!r} - running without detection")
+            log_error(f"[WARN] Model failed to load: {e!r} - running without detection",
+                      logging.WARNING)
+            check("FAIL", "Model", f"{os.path.basename(MODEL_PATH)} failed to load: {e!r} - NO DETECTION")
 
     if interpreter is not None:
+        if not os.path.exists(DEVICE_INDEX):
+            syslog.warning("Camera device path does not exist: %s", DEVICE_INDEX)
         cap = cv2.VideoCapture(DEVICE_INDEX, cv2.CAP_V4L2)
         if not cap.isOpened():
+            check("FAIL", "Camera", f"could not open {DEVICE_INDEX}")
             raise RuntimeError(f"Could not open webcam at {DEVICE_INDEX}")
         # MJPG must be requested BEFORE width/height/fps (YUYV caps at 25 fps).
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -221,23 +548,65 @@ try:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUTION[1])
         cap.set(cv2.CAP_PROP_FPS,          FRAMERATE)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)   # newest frame only
-        print(f"Webcam opened at {DEVICE_INDEX} - "
-              f"requested {RESOLUTION[0]}x{RESOLUTION[1]} @ {FRAMERATE}fps")
-        print(f"Settling... waiting {INITIAL_WAIT}s")
+        syslog.info("Webcam opened at %s - requested %dx%d @ %dfps",
+                    DEVICE_INDEX, RESOLUTION[0], RESOLUTION[1], FRAMERATE)
+        syslog.info("Settling... waiting %ss", INITIAL_WAIT)
         time.sleep(INITIAL_WAIT)
 
         # Applied in dict order: auto modes are switched to manual first.
+        ctrl_bad = []
         for ctrl, value in CAMERA_CONTROLS.items():
-            r = subprocess.run(
-                ["v4l2-ctl", "-d", DEVICE_INDEX, f"--set-ctrl={ctrl}={value}"],
-                capture_output=True, text=True)
-            if r.returncode != 0:
-                print(f"[WARN] Failed to set {ctrl}={value}: {r.stderr.strip()}")
-            else:
-                print(f"Set {ctrl} = {value}")
-        print(f"Waiting {LOCK_WAIT}s for settings to take effect...")
+            try:
+                r = subprocess.run(
+                    ["v4l2-ctl", "-d", DEVICE_INDEX, f"--set-ctrl={ctrl}={value}"],
+                    capture_output=True, text=True, timeout=5)
+                if r.returncode != 0:
+                    ctrl_bad.append(ctrl)
+                    syslog.warning("Failed to set %s=%s: %s", ctrl, value, r.stderr.strip())
+                else:
+                    syslog.debug("Set %s = %s", ctrl, value)
+            except Exception as e:
+                ctrl_bad.append(ctrl)
+                syslog.warning("Failed to set %s=%s: %r", ctrl, value, e)
+        if ctrl_bad:
+            check("WARN", "Camera controls", f"{len(ctrl_bad)} of {len(CAMERA_CONTROLS)} not applied: "
+                                             f"{', '.join(ctrl_bad)} (exposure/white balance may drift)")
+        else:
+            check("OK", "Camera controls", f"all {len(CAMERA_CONTROLS)} v4l2 controls applied")
+        syslog.info("Waiting %ss for settings to take effect...", LOCK_WAIT)
         time.sleep(LOCK_WAIT)
-        print("Camera ready")
+
+        # Read a burst of frames: proves the camera delivers, and measures its rate.
+        _t0 = time.time()
+        _good = 0
+        for _ in range(15):
+            _r, _f = cap.read()
+            if _r:
+                _good += 1
+                selftest_frame = _f
+        _dt = max(time.time() - _t0, 1e-6)
+        if _good == 0:
+            check("FAIL", "Camera", "opened but delivered no frames - check cable / USB port "
+                                    "(detection cannot run)")
+        else:
+            _h, _w = selftest_frame.shape[:2]
+            _fps = _good / _dt
+            _bright = float(selftest_frame.mean())
+            _notes = []
+            if (_w, _h) != tuple(RESOLUTION):
+                _notes.append(f"resolution is {_w}x{_h}, requested {RESOLUTION[0]}x{RESOLUTION[1]}")
+            if _fps < 0.6 * FRAMERATE:
+                _notes.append(f"low read rate (requested {FRAMERATE} fps)")
+            if _bright < 8:
+                _notes.append("image almost black (lens covered / no light?)")
+            elif _bright > 247:
+                _notes.append("image almost white (overexposed?)")
+            check("WARN" if _notes else "OK", "Camera",
+                  f"{_w}x{_h} MJPG, {_fps:.1f} fps read rate, brightness {_bright:.0f}/255"
+                  + (("; " + "; ".join(_notes)) if _notes else ""))
+        syslog.info("Camera ready")
+    else:
+        check("SKIP", "Camera", "not opened (no model loaded, so detection is off)")
 
     if lcd_ok:
         lcd_show("System Ready", "Press Start")
@@ -251,12 +620,22 @@ except Exception as e:
         motors_off()
     except Exception:
         pass
+    try:
+        print_selfcheck()
+    except Exception:
+        pass
     raise
 
 # ─── Tracker ─────────────────────────────────────────────────────────────────
+kick_count = 0              # kicks this batch (log / health only)
+batch_start_t = 0.0
+
+
 def trigger_actuator():
     """Queue one servo kick (non-blocking; rejector worker fires it in order)."""
-    print("[ACTUATOR] Kicker triggered - rejecting pulp")
+    global kick_count
+    kick_count += 1
+    syslog.info("[ACTUATOR] Kicker triggered - rejecting pulp (kick #%d this batch)", kick_count)
     schedule_kick(KICK_DELAY_SEC)
 
 
@@ -335,13 +714,14 @@ class PulpTracker:
                 e["class_name"] = CLASSES.get(winner, "unknown")
                 e["confirmed"] = True
                 self.counts[winner] += 1
-                print(f"[CONFIRMED] {e['class_name']} (votes good={v[0]:.2f} "
-                      f"reject={v[1]:.2f}) after {e['hits']} frames")
+                syslog.info("[CONFIRMED] %s (votes good=%.2f reject=%.2f) after %d frames "
+                            "| totals G:%d R:%d", e["class_name"], v[0], v[1], e["hits"],
+                            self.counts[0], self.counts[1])
 
         if (line_y is not None and e["class_id"] == REJECT_CLASS
                 and self._touches(e["box"], line_y)):
             if not e["touched_line"]:
-                print("[LINE] reject touched the trigger line")
+                syslog.info("[LINE] reject touched the trigger line")
             e["touched_line"] = True
 
         # Kick only once: confirmed AND touched the line.
@@ -393,6 +773,13 @@ class PulpTracker:
 
 tracker = PulpTracker(CONFIRM_FRAMES, PROXIMITY_PX, MAX_MISSED)
 
+
+def log_batch_end(reason):
+    dur = time.time() - batch_start_t if batch_start_t else 0.0
+    syslog.info("[BATCH] ended (%s) after %.0f s: good=%d reject=%d kicks=%d",
+                reason, dur, tracker.counts[0], tracker.counts[1], kick_count)
+
+
 # ─── Inference ───────────────────────────────────────────────────────────────
 def get_crop_box(frame_w, frame_h):
     """Detection zone (x0, y0, w, h) in full-frame pixels. Same rule as capture.py."""
@@ -426,8 +813,8 @@ def _debug_scores(confs, class_ids):
     if t - _last_score_print >= 1.0:
         _last_score_print = t
         k = int(np.argmax(confs))
-        print(f"[SCORE] best raw conf {confs[k]:.3f} "
-              f"({CLASSES.get(int(class_ids[k]), '?')}), threshold {CONF_THRESHOLD}")
+        syslog.info("[SCORE] best raw conf %.3f (%s), threshold %s",
+                    confs[k], CLASSES.get(int(class_ids[k]), "?"), CONF_THRESHOLD)
 
 
 def run_inference(frame_bgr):
@@ -482,8 +869,202 @@ def run_inference(frame_bgr):
     return dets
 
 
+# ─── Start-up self-check (runs once, before the inference thread starts) ─────
+def _pin_check(pin):
+    v = read_pin(pin)
+    if v is None:
+        return ("WARN", f"GPIO{pin}: could not read the pin")
+    if v == 1:
+        return ("OK", f"GPIO{pin} idle HIGH (not pressed)")
+    return ("WARN", f"GPIO{pin} reads LOW at boot: held down, shorted or miswired")
+
+
+def chk_lcd():
+    if not lcd_ok:
+        return ("FAIL", f"init failed ({lcd_err}); no display, but the sorter still runs")
+    p = i2c_probe(LCD_ADDRESS)
+    if p is True:
+        return ("OK", f"16x2 init ok, 0x{LCD_ADDRESS:02X} responds on I2C bus 1")
+    if p is False:
+        return ("WARN", f"init ok but 0x{LCD_ADDRESS:02X} not seen by i2cdetect")
+    return ("OK", "init ok (i2cdetect not available - bus not probed)")
+
+
+def chk_estop_button():
+    v = read_pin(ESTOP_PIN)
+    if v is None:
+        return ("WARN", f"GPIO{ESTOP_PIN}: could not read the pin")
+    stop_level = 1 if ESTOP_NORMALLY_CLOSED else 0
+    if v == stop_level:
+        return ("WARN", f"GPIO{ESTOP_PIN} reads STOP at boot (button pressed or wiring fault)")
+    note = "" if ESTOP_NORMALLY_CLOSED else "; NO contact: a broken wire is NOT detected"
+    return ("OK", f"GPIO{ESTOP_PIN} released (run){note}")
+
+
+def chk_enable_switch():
+    v = read_pin(ENABLE_PIN)
+    if v is None:
+        return ("WARN", f"GPIO{ENABLE_PIN}: could not read the pin")
+    if v == int(ENABLE_STOP_LEVEL):
+        return ("WARN", f"GPIO{ENABLE_PIN} RELEASED or wire broken - system starts STOPPED; "
+                        f"engage the enable switch to run")
+    return ("OK", f"GPIO{ENABLE_PIN} engaged (run); a released switch or broken wire will stop")
+
+
+def chk_stop_logic():
+    active = estop_active()
+    cause = estop_cause()
+    b = read_pin(ESTOP_PIN)
+    e = read_pin(ENABLE_PIN)
+    if b is None or e is None:
+        return ("INFO", f"stop active={active} cause={cause} (raw pins unreadable)")
+    raw_stop = (b == (1 if ESTOP_NORMALLY_CLOSED else 0)) or (e == int(ENABLE_STOP_LEVEL))
+    if raw_stop != bool(active):
+        return ("WARN", f"estop module says stopped={active} but pin levels say {raw_stop}")
+    return ("OK", f"stop logic agrees with pins: stopped={'yes (' + str(cause) + ')' if active else 'no'}")
+
+
+def chk_inference():
+    if interpreter is None:
+        return ("SKIP", "no model loaded")
+    frame = selftest_frame
+    src = "live camera frame"
+    if frame is None:
+        frame = np.zeros((RESOLUTION[1], RESOLUTION[0], 3), np.uint8)
+        src = "blank test frame"
+    times = []
+    n = 0
+    for _ in range(4):                       # first run includes warm-up
+        t0 = time.time()
+        n = len(run_inference(frame))
+        times.append((time.time() - t0) * 1000.0)
+    ms = sorted(times[1:])[1]                # median of the last 3
+    detail = (f"{ms:.0f} ms per frame (max ~{1000.0 / max(ms, 1e-3):.1f} inferences/s), "
+              f"{n} detection(s) on {src}")
+    if ms > INF_WARN_MS:
+        return ("WARN", detail + " - slow; the sorter will see few frames per pulp")
+    return ("OK", detail)
+
+
+def chk_crop():
+    if interpreter is None:
+        return ("SKIP", "no model loaded")
+    if (CROP_W, CROP_H) != (img_w, img_h):
+        return ("WARN", f"crop {CROP_W}x{CROP_H} is resized to the model's {img_w}x{img_h} "
+                        f"(slightly stretched vs training; capture/training use {img_w}x{img_h})")
+    return ("OK", f"crop {CROP_W}x{CROP_H} matches the model input")
+
+
+def chk_trigger():
+    if TRIGGER_LINE_OFFSET > CROP_H or TRIGGER_LINE_OFFSET < 0:
+        return ("WARN", f"trigger line {TRIGGER_LINE_OFFSET}px is outside the {CROP_H}px crop - "
+                        f"rejects would never trigger")
+    return ("OK", f"trigger line {TRIGGER_LINE_OFFSET}px from crop top (crop height {CROP_H}px)")
+
+
+def chk_kick():
+    if KICK_DELAY_SEC == 0.0:
+        return ("INFO", "KICK_DELAY_SEC = 0.0: not yet set from camera-to-kicker distance / belt speed")
+    return ("OK", f"KICK_DELAY_SEC = {KICK_DELAY_SEC:.2f} s")
+
+
+def chk_power():
+    temp = cpu_temp_c()
+    flags = throttle_flags()
+    parts, bad = [], False
+    if temp is not None:
+        parts.append(f"CPU {temp:.1f} C")
+        bad = bad or temp >= TEMP_WARN_C
+    if flags is None:
+        parts.append("throttle flags unavailable")
+    else:
+        now_f, past_f = flags
+        if now_f:
+            parts.append("NOW: " + ", ".join(now_f))
+            bad = True
+        if past_f:
+            parts.append("since boot: " + ", ".join(past_f))
+            bad = True
+        if not now_f and not past_f:
+            parts.append("no throttling / under-voltage")
+    if temp is None and flags is None:
+        return ("SKIP", "not a Raspberry Pi or sensors unavailable")
+    return ("WARN" if bad else "OK", "; ".join(parts))
+
+
+def chk_disk():
+    u = shutil.disk_usage(HERE)
+    free_gb = u.free / 1e9
+    return ("WARN" if free_gb < 0.5 else "OK", f"{free_gb:.1f} GB free")
+
+
+def chk_overlay():
+    p = gpio_shutdown_overlay_present()
+    if p is None:
+        return ("SKIP", "config.txt not found / not readable")
+    if p:
+        return ("WARN", "dtoverlay=gpio-shutdown is enabled in config.txt - it conflicts with the "
+                        "Python-managed Shutdown button (remove it and reboot)")
+    return ("OK", "kernel gpio-shutdown overlay not enabled")
+
+
+def chk_shutdown_perm():
+    p = shutdown_permission()
+    if p is True:
+        return ("OK", "this user can run 'sudo -n shutdown' (not executed)")
+    if p is False:
+        return ("WARN", "cannot confirm passwordless 'sudo -n shutdown'; the Shutdown button may "
+                        "stop the program but not power the Pi off")
+    return ("SKIP", "could not check sudo")
+
+
+def chk_software():
+    return ("INFO", f"Python {sys.version.split()[0]}, OpenCV {cv2.__version__}, NumPy {np.__version__}")
+
+
+def run_selftest():
+    # Let the stop-input debounce settle so the logic check reads real values.
+    try:
+        for _ in range(6):
+            estop_active()
+            time.sleep(0.03)
+    except Exception:
+        pass
+    for name, fn in (("LCD", chk_lcd), ("Start button", lambda: _pin_check(START_BUTTON_PIN)),
+                     ("Shutdown button", lambda: _pin_check(SHUTDOWN_BUTTON_PIN)),
+                     ("E-stop button", chk_estop_button), ("Enable switch", chk_enable_switch),
+                     ("Stop logic", chk_stop_logic), ("Inference", chk_inference),
+                     ("Crop vs model", chk_crop), ("Trigger line", chk_trigger),
+                     ("Kick delay", chk_kick), ("Power / thermal", chk_power),
+                     ("Disk", chk_disk), ("Shutdown overlay", chk_overlay),
+                     ("Shutdown perm", chk_shutdown_perm), ("Software", chk_software)):
+        try:
+            r = fn()
+            if r:
+                check(r[0], name, r[1])
+        except Exception as e:
+            check("WARN", name, f"self-check itself failed: {e!r}")
+    print_selfcheck()
+    if interpreter is None:
+        syslog.error("DETECTION IS OFF: relays, buttons and LCD work, but no pulp will be "
+                     "detected and NO rejects will be kicked. See the Model/Camera lines above.")
+    n_ok, n_warn, n_fail = selfcheck_counts()
+    syslog.info("Boot took %.1f s", time.time() - t_boot)
+    if lcd_ok:
+        if n_warn or n_fail:
+            lcd_show("Self-check", f"{n_warn}W {n_fail}F see log")
+            time.sleep(1.5)
+        else:
+            lcd_show("Self-check", "all OK")
+            time.sleep(0.8)
+
+
+run_selftest()
+
+# ─── Worker thread, queues, runtime health ───────────────────────────────────
 frame_queue = queue.Queue(maxsize=1)
 detection_queue = queue.Queue(maxsize=1)
+inf_stats = {"count": 0, "errors": 0, "ms_avg": 0.0, "last_ms": 0.0, "last_t": 0.0}
 
 
 def inference_worker():
@@ -493,8 +1074,20 @@ def inference_worker():
         except queue.Empty:
             continue
         t0 = time.time()
-        dets = run_inference(frame)
+        try:
+            dets = run_inference(frame)
+        except Exception as e:
+            inf_stats["errors"] += 1
+            if inf_stats["errors"] <= 3 or inf_stats["errors"] % 100 == 0:
+                syslog.error("[MODEL] inference error #%d: %r", inf_stats["errors"], e,
+                             exc_info=True)
+            time.sleep(0.1)
+            continue                         # keep the thread alive
         inf_ms = (time.time() - t0) * 1000
+        inf_stats["count"] += 1
+        inf_stats["last_ms"] = inf_ms
+        inf_stats["ms_avg"] = inf_ms if inf_stats["count"] == 1 else 0.9 * inf_stats["ms_avg"] + 0.1 * inf_ms
+        inf_stats["last_t"] = time.time()
         if not detection_queue.empty():
             try:
                 detection_queue.get_nowait()
@@ -502,14 +1095,14 @@ def inference_worker():
                 pass
         detection_queue.put(dets)
         if dets:
-            print(f"[DETECTIONS] {len(dets)} raw found (inference {inf_ms:.0f} ms)")
-            for d in dets:
-                print(f"  {d['class_name']} {d['confidence']:.2f}")
+            syslog.debug("[DETECTIONS] %d raw found (inference %.0f ms): %s", len(dets), inf_ms,
+                         ", ".join(f"{d['class_name']} {d['confidence']:.2f}" for d in dets))
 
 
 inference_thread = None
 if interpreter is not None:
-    inference_thread = threading.Thread(target=inference_worker, daemon=True)
+    inference_thread = threading.Thread(target=inference_worker, daemon=True,
+                                        name="inference")
     inference_thread.start()
 
 
@@ -523,6 +1116,7 @@ def _drain(q):
 def reopen_camera():
     """Release and reopen the webcam, re-apply locked controls. True if a frame reads."""
     global cap
+    syslog.info("[CAMERA] reopening webcam")
     try:
         cap.release()
     except Exception:
@@ -531,7 +1125,7 @@ def reopen_camera():
     dev = os.path.realpath(CAM_BY_ID) if os.path.exists(CAM_BY_ID) else DEVICE_INDEX
     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
     if not cap.isOpened():
-        print(f"[CAMERA] reopen failed: {dev} did not open")
+        syslog.warning("[CAMERA] reopen failed: %s did not open", dev)
         return False
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,  RESOLUTION[0])
@@ -539,11 +1133,14 @@ def reopen_camera():
     cap.set(cv2.CAP_PROP_FPS,          FRAMERATE)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     for ctrl, value in CAMERA_CONTROLS.items():
-        subprocess.run(["v4l2-ctl", "-d", dev, f"--set-ctrl={ctrl}={value}"],
-                       capture_output=True, text=True)
+        try:
+            subprocess.run(["v4l2-ctl", "-d", dev, f"--set-ctrl={ctrl}={value}"],
+                           capture_output=True, text=True, timeout=5)
+        except Exception as e:
+            syslog.warning("[CAMERA] could not set %s: %r", ctrl, e)
     time.sleep(LOCK_WAIT)
     ok, _ = cap.read()
-    print(f"[CAMERA] reopened {dev}, first read {'ok' if ok else 'FAILED'}")
+    syslog.info("[CAMERA] reopened %s, first read %s", dev, "ok" if ok else "FAILED")
     return ok
 
 
@@ -570,9 +1167,82 @@ cam_fail_since = None
 cam_next_reopen = 0.0
 cam_paused = False
 cam_paused_at = 0.0
+last_frame_t = 0.0          # time of the last good camera frame
 shutdown_requested = False
 estop_paused = False        # True while the button is pressed OR the enable switch is released
 estop_last = 0.0
+estop_since = 0.0
+_hb_last_t = time.time()
+_hb_last_inf = 0
+
+
+def _onoff(v):
+    return "?" if v is None else ("on" if v else "off")
+
+
+def health_report():
+    """One [HEALTH] line with the status of every component, plus rate-limited warnings."""
+    global _hb_last_t, _hb_last_inf
+    now = time.time()
+    dt = max(now - _hb_last_t, 1e-6)
+    inf_fps = (inf_stats["count"] - _hb_last_inf) / dt
+    _hb_last_t, _hb_last_inf = now, inf_stats["count"]
+    active = state in ("FEEDING", "SORTING")
+    st = state + (f"/{phase}" if state == "SORTING" and phase else "")
+    try:
+        stop = f"YES({estop_cause()})" if estop_paused else "no"
+    except Exception:
+        stop = "YES" if estop_paused else "no"
+
+    if cap is None:
+        cam = "n/a"
+    elif not active:
+        cam = "idle"
+    elif cam_paused or cam_fail_since is not None:
+        cam = f"FAIL({now - cam_fail_since:.0f}s)" if cam_fail_since else "FAIL"
+    else:
+        cam = f"ok(last frame {now - last_frame_t:.2f}s ago)"
+
+    alive = inference_thread is not None and inference_thread.is_alive()
+    if interpreter is None:
+        mdl = "none"
+    else:
+        mdl = (f"{'ok' if alive else 'THREAD DEAD'} {inf_stats['ms_avg']:.0f}ms "
+               f"{inf_fps:.1f}/s err={inf_stats['errors']}")
+
+    lcd = "off" if not lcd_ok else ("ok" if lcd_errors == 0 else f"ERR x{lcd_errors}")
+    temp = cpu_temp_c()
+    flags = throttle_flags()
+    pw = "?"
+    if flags is not None:
+        pw = "ok" if not flags[0] else ",".join(flags[0])
+        if flags[1] and not flags[0]:
+            pw = "ok(past: " + ",".join(flags[1]) + ")"
+    syslog.info("[HEALTH] state=%s stop=%s | cam=%s loop=%.1ffps | model=%s | lcd=%s | "
+                "relays(cmd) C=%s K=%s D=%s | G:%d R:%d kicks=%d tracks=%d | cpu=%s power=%s",
+                st, stop, cam, current_fps if active else 0.0, mdl, lcd,
+                _onoff(relay_state["conveyor"]), _onoff(relay_state["cracker"]),
+                _onoff(relay_state["dispenser"]), tracker.counts[0], tracker.counts[1],
+                kick_count, len(tracker.pool),
+                f"{temp:.1f}C" if temp is not None else "?", pw)
+
+    if active and interpreter is not None:
+        if not alive:
+            warn_limited("thread", "[HEALTH] inference thread is NOT running - no detection!",
+                         60.0, logging.ERROR)
+        elif (not cam_paused and inf_stats["last_t"]
+              and now - inf_stats["last_t"] > INF_STALE_SEC):
+            warn_limited("inf_stale", f"[HEALTH] no finished inference for "
+                                      f"{now - inf_stats['last_t']:.0f} s while running", 60.0)
+        if not cam_paused and 0 < current_fps < LOW_FPS_WARN:
+            warn_limited("fps", f"[HEALTH] main loop only {current_fps:.1f} fps", 120.0)
+    if temp is not None and temp >= TEMP_WARN_C:
+        warn_limited("temp", f"[HEALTH] CPU at {temp:.1f} C - close to throttling", 120.0)
+    if flags and flags[0]:
+        warn_limited("throttle", f"[HEALTH] Pi reports: {', '.join(flags[0])} "
+                                 f"(check the power supply / cooling)", 120.0)
+    if lcd_ok and lcd_errors >= 3:
+        warn_limited("lcd_down", f"[HEALTH] LCD failed {lcd_errors} writes in a row", 120.0)
 
 
 def apply_outputs():
@@ -610,7 +1280,8 @@ def abort_to_idle():
     tracker and G/R counts reset."""
     global state, phase, idle_title, dispenser_end, belt_end, tracked
     global cam_fail_since, cam_paused, last_lcd
-    print(f"[STATE] Shutdown button pressed during {state} - batch aborted, back to Idle")
+    syslog.warning("[STATE] Shutdown button pressed during %s - batch aborted, back to Idle", state)
+    log_batch_end("aborted by Shutdown button")
     all_off()
     clear_pending()
     tracker.reset()                      # clears tracks and G/R counts
@@ -626,10 +1297,20 @@ def abort_to_idle():
     state = "IDLE"
 
 
+syslog.info("[STATE] Idle - ready for Start")
 if lcd_ok:
     lcd_clear()
 
 while not stop_event.is_set():
+
+    # ── Periodic health report (every pass is cheap; the report runs rarely) ─
+    if time.time() - _hb_last_t >= (HEALTH_INTERVAL_SEC if state != "IDLE"
+                                    else HEALTH_IDLE_INTERVAL_SEC):
+        try:
+            health_report()
+        except Exception as e:
+            warn_limited("hb", f"[HEALTH] report failed: {e!r}", 300.0)
+            _hb_last_t = time.time()
 
     # ── STOP INPUTS: dispenser + cracker only (conveyor keeps running) ──────
     # Active = emergency button pressed OR enable switch released.
@@ -638,8 +1319,9 @@ while not stop_event.is_set():
         if not estop_paused:
             estop_paused = True
             estop_last = t_e
-            print(f"[ESTOP] Active ({estop_cause()}) - dispenser and cracker off, "
-                  f"conveyor keeps running")
+            estop_since = t_e
+            syslog.warning("[ESTOP] Active (%s) - dispenser and cracker off, "
+                           "conveyor keeps running", estop_cause())
             if state != "IDLE" and not cam_paused:
                 cracker_off()
                 dispenser_off()
@@ -651,7 +1333,8 @@ while not stop_event.is_set():
         estop_last = t_e
     elif estop_paused:
         estop_paused = False
-        print(f"[ESTOP] Cleared - resuming ({state})")
+        syslog.info("[ESTOP] Cleared after %.1f s - resuming (%s)",
+                    time.time() - estop_since, state)
         if state != "IDLE" and not cam_paused:
             apply_outputs()                  # camera recovery restores them otherwise
         last_lcd = 0.0                       # redraw the status line immediately
@@ -664,7 +1347,7 @@ while not stop_event.is_set():
             lcd_show(idle_title or "System Ready", "Press Start")
 
         if shutdown_event(in_idle=True) == "hold":
-            print("[STATE] Shutdown button held - shutting down")
+            syslog.warning("[STATE] Shutdown button held - shutting down")
             shutdown_requested = True
             # Immediately replace the idle message; leave this on the LCD
             # while the motors, camera, and GPIO are being cleaned up.
@@ -672,10 +1355,18 @@ while not stop_event.is_set():
                 lcd_show("Shutting Down", "Please wait...")
             break
 
-        if start_pressed() and not stop_event.is_set() and not estop_paused:
-            print("[STATE] Start pressed - Feeding")
+        pressed = start_pressed()
+        if pressed and estop_paused:
+            syslog.warning("[BUTTON] Start pressed but ignored - stop input active (%s)",
+                           estop_cause())
+            pressed = False
+        if pressed and not stop_event.is_set():
+            syslog.info("[STATE] Start pressed - Feeding")
             tracker.reset()
             tracked = []
+            kick_count = 0
+            batch_start_t = time.time()
+            inf_stats["last_t"] = time.time()    # restart the stalled-inference timer
             clear_pending()
             _drain(frame_queue)
             _drain(detection_queue)
@@ -699,14 +1390,14 @@ while not stop_event.is_set():
 
     # ── Start button during FEEDING = switch to SORTING ─────────────────────
     if state == "FEEDING" and start_pressed():
-        print(f"[STATE] Start pressed - switching to Sorting: dispenser "
-              f"{DISPENSER_SEC:.0f} s, then belt {BELT_SEC:.0f} s")
+        syslog.info("[STATE] Start pressed - switching to Sorting: dispenser "
+                    "%.0f s, then belt %.0f s", DISPENSER_SEC, BELT_SEC)
         begin_sorting()
         continue
 
     # ── Start button during SORTING = return to FEEDING + SORTING ────────────
     if state == "SORTING" and start_pressed():
-        print("[STATE] Start pressed during Sorting - returning to Feeding+Sorting")
+        syslog.info("[STATE] Start pressed during Sorting - returning to Feeding+Sorting")
         # Reset both SORTING timers. The next Start press will begin a fresh
         # DISPENSE phase followed by a fresh BELT phase.
         phase = ""
@@ -723,7 +1414,7 @@ while not stop_event.is_set():
     if state == "SORTING" and not cam_paused:
         t_now = time.time()
         if phase == "DISPENSE" and t_now >= dispenser_end:
-            print("[STATE] Dispenser stopped - belt runs on its own")
+            syslog.info("[STATE] Dispenser stopped - belt runs on its own")
             dispenser_off()
             phase = "BELT"
             belt_end = t_now + BELT_SEC          # only used if there is no camera
@@ -739,8 +1430,9 @@ while not stop_event.is_set():
             else:
                 finished = t_now >= belt_end     # no sensor: fixed timer
             if finished:
-                print(f"[STATE] No confirmed pulp for {EMPTY_WINDOW_SEC:.0f} s "
-                      f"- belt stopped, back to Idle")
+                syslog.info("[STATE] No confirmed pulp for %.0f s - belt stopped, back to Idle",
+                            EMPTY_WINDOW_SEC)
+                log_batch_end("belt empty")
                 all_off()
                 state = "IDLE"
                 continue
@@ -755,10 +1447,10 @@ while not stop_event.is_set():
             if cam_fail_since is None:
                 cam_fail_since = now_f
                 cam_next_reopen = CAM_REOPEN_SEC
-                print("[WARN] Frame grab failed - retrying")
+                syslog.warning("[WARN] Frame grab failed - retrying")
             failed_for = now_f - cam_fail_since
             if failed_for >= CAM_PAUSE_SEC and not cam_paused:
-                print(f"[CAMERA] no frame for {failed_for:.1f} s - belt paused")
+                syslog.error("[CAMERA] no frame for %.1f s - belt paused", failed_for)
                 motors_off()
                 cam_paused, cam_paused_at = True, now_f
                 lcd_show("Camera problem", "Belt paused")
@@ -767,6 +1459,7 @@ while not stop_event.is_set():
                 reopen_camera()
             if failed_for >= CAM_ABORT_SEC:
                 log_error("[CAMERA] still no frame - aborting batch")
+                log_batch_end("camera abort")
                 motors_off()
                 tracker.pool, tracked = [], []
                 cam_fail_since, cam_paused = None, False
@@ -777,8 +1470,9 @@ while not stop_event.is_set():
             time.sleep(0.05)
             continue
 
+        last_frame_t = time.time()
         if cam_fail_since is not None:
-            print(f"[CAMERA] recovered after {time.time() - cam_fail_since:.1f} s")
+            syslog.info("[CAMERA] recovered after %.1f s", time.time() - cam_fail_since)
             cam_fail_since = None
             if cam_paused:
                 if state == "SORTING":
@@ -821,7 +1515,7 @@ while not stop_event.is_set():
         if time.time() - fps_timer >= 1.0:
             current_fps = fps_counter / (time.time() - fps_timer)
             fps_counter, fps_timer = 0, time.time()
-            print(f"[FPS] {current_fps:.1f}")
+            syslog.debug("[FPS] %.1f", current_fps)
 
     good_n, rej_n = tracker.counts[0], tracker.counts[1]
 
@@ -856,6 +1550,10 @@ while not stop_event.is_set():
         time.sleep(0.02)    # no-model mode: nothing to read, don't spin
 
 # ─── Cleanup (GPIO.cleanup must be last) ─────────────────────────────────────
+syslog.info("[STOP] Main loop ended (%s) - cleaning up",
+            "Shutdown button" if shutdown_requested else "signal / quit key")
+if state != "IDLE":
+    log_batch_end("program stopped")
 stop_event.set()
 if inference_thread is not None:
     inference_thread.join(timeout=3.0)
@@ -875,10 +1573,11 @@ if lcd_ok:
         lcd_clear()
         lcd_show("Power Off")
 cleanup_buttons()
-print("Stopped")
+syslog.info("[STOP] Cleanup complete - relays off, GPIO released. Stopped.")
 
 if shutdown_requested:
     # Needs root (service running as root) or a passwordless sudo rule.
+    syslog.warning("[SHUTDOWN] running: sudo -n shutdown -h now")
     r = subprocess.run(["sudo", "-n", "shutdown", "-h", "now"],
                        capture_output=True, text=True)
     if r.returncode != 0:
