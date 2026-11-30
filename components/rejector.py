@@ -19,7 +19,7 @@ SERVO_PIN = 12
 REST_ANGLE = 180     # arm clear of the belt
 KICK_ANGLE = 50    # arm pushed across the belt (mirrored: was 0)
 MOVE_SEC = 0.20     # time allowed for the arm to reach the kick position
-HOLD_SEC = 0.15     # time held at the kick position
+HOLD_SEC = 0.01     # time held at the kick position
 REST_SEC = 0.30     # time allowed to return to rest (longer so it always arrives)
 
 PWM_PERIOD_NS = 20_000_000      # 50 Hz
